@@ -156,10 +156,10 @@ const upSecs = s => { const m = /^Up (?:(Less than a|About an?|\d+)) (second|min
 const running = new Set();   // Anfragen unterwegs: ein Doppelklick schickt nichts zweimal
 async function act({ dialog, key, label, url, body, done, after, still }) {
   const once = url + JSON.stringify(body);
-  if (key && pending.has(key) || running.has(once)) return;
-  if (dialog && !await confirmDialog(dialog)) return;
-  if (S && still && !still()) return toast(`${label}: nicht ausgeführt, der Zustand hat sich inzwischen geändert.`, 'warn');
-  if (key && pending.has(key) || running.has(once)) return; running.add(once);
+  if (key && pending.has(key) || running.has(once)) return; running.add(once);   // gilt schon, während der Dialog offen ist
+  if (dialog && !await confirmDialog(dialog)) return running.delete(once);
+  if (S && still && !still()) { running.delete(once); return toast(`${label}: nicht ausgeführt, der Zustand hat sich inzwischen geändert.`, 'warn'); }
+  if (key && pending.has(key)) return running.delete(once);
   if (key) { pend(key, label, done); render(); }
   try {
     const r = await api('POST', url, body);

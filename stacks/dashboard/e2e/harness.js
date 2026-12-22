@@ -86,8 +86,10 @@ async function start({ hardware = true, containers, guests, env = {}, devices } 
   w.stop = async () => { await w.down(); w.closers.forEach(f => f()); fs.rmSync(dir, { recursive: true, force: true }); };
   w.state = async () => (await fetch(w.url + '/api/state')).json();
   w.until = async (fn, ms = 20000) => { const end = Date.now() + ms; for (;;) { const s = await w.state(); if (fn(s)) return s; if (Date.now() > end) throw new Error('Zustand nicht erreicht: ' + fn); await sleep(100); } };
+  try {
   await w.up();
   if (hardware) await w.until(s => s.containers.length === w.docker.list.length && s.nodes.pve4?.online && (devices || s.servers.some(d => d.caps.length)) && (devices || s.servers.every(d => d.online || !d.driver)));
+  } catch (e) { await w.stop(); throw e; }   // keinen Prozess zurücklassen
   return w;
 }
 
