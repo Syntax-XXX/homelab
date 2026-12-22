@@ -121,9 +121,9 @@ function findings() {
   for (const c of containers()) {
     const st = ctState(c), code = exitCode(c), href = '#/logs/' + c.key.split('/').map(encodeURIComponent).join('/');
     if (st.cls === 'crit') add(2, c.name, `Container ${st.label} (${c.host})`, href);
-    else if (code && code !== 143 && code !== 137) add(1, c.name, `Container mit Fehlercode ${code} beendet (${c.host})`, href);
+    else if (code && code !== 143 && code !== 137) add(arr(S.services).some(s => s.container === c.key) ? 2 : 1, c.name, `Container mit Fehlercode ${code} beendet (${c.host})`, href);
   }
-  const ctBad = new Set(containers().filter(c => ctState(c).cls === 'crit').map(c => c.key));
+  const ctBad = new Set(containers().filter(c => ctState(c).cls === 'crit' || ![null, 0, 137, 143].includes(exitCode(c))).map(c => c.key));
   for (const sv of arr(S.services)) if (!sv.pveNode && svcState(sv) === 'crit' && !ctBad.has(sv.container)) add(2, sv.name, S.kuma?.[sv.kuma]?.status === 0 ? 'Uptime Kuma meldet den Dienst als gestört' : 'Container läuft nicht', sv.container ? '#/logs/' + sv.container : null);
   for (const [k, v] of Object.entries(S.errors || {})) if (v && !said.has(k) && ![...said].some(x => x && x !== 'docker' && (String(v).includes(x)))) add(1, 'Abfrage ' + k, String(v), null);
   return out.sort((a, b) => b.sev - a.sev);
@@ -180,7 +180,7 @@ function powerOps(d) {
   const ops = arr(d.powerOps);
   if (d.power === 'on') return d.online === false ? [] : ['soft', 'reset', 'cycle', 'off'].filter(o => ops.includes(o));
   const canWake = d.power === 'off' || ops.every(o => o === 'on');   // reine Aufweck-Geräte melden oft keinen Zustand
-  return canWake && ops.includes('on') && !(d.online === false && d.error && d.power !== 'off') && !nodeOf(d)?.online ? ['on'] : [];
+  return canWake && ops.includes('on') && !(d.online === false && d.error && d.power !== 'off') && (d.power === 'off' || !nodeOf(d)?.online) ? ['on'] : [];
 }
 const devKey = d => 'dev:' + d.id;
 const powerButtons = d => pendHtml(devKey(d)) || powerOps(d).map(o => btn(POWER[o][0], 'power', { id: d.id, op: o }, o === 'on' ? 'primary' : POWER[o][1] ? 'danger' : '')).join('');

@@ -19,10 +19,10 @@ const cssVar = v => getComputedStyle(document.documentElement).getPropertyValue(
 
 // ---------- Formatierung: fehlende Werte sind immer "–", nie 0
 const nf = (v, d = 0) => num(v) == null ? DASH : v.toLocaleString('de-DE', { minimumFractionDigits: d, maximumFractionDigits: d });
-const unit = (v, u, d = 0) => num(v) == null ? DASH : nf(v, d) + ' ' + u;
+const unit = (v, u, d = 0) => num(v) == null ? DASH : nf(v, d) + '\u00a0' + u;
 const share = (u, t) => num(u) == null || !num(t) ? null : u / t * 100;
 const pc = (p, d = 0) => unit(p, '%', d);
-function scaled(v, base, units, d) { if (num(v) == null) return DASH; let i = 0; while (Math.abs(v) >= base && i < units.length - 1) { v /= base; i++; } return nf(v, i === 0 ? 0 : d ?? (Math.abs(v) < 10 ? 1 : 0)) + ' ' + units[i]; }
+function scaled(v, base, units, d) { if (num(v) == null) return DASH; let i = 0; while (Math.abs(v) >= base && i < units.length - 1) { v /= base; i++; } return nf(v, i === 0 ? 0 : d ?? (Math.abs(v) < 10 ? 1 : 0)) + '\u00a0' + units[i]; }
 const bytes = (b, d = 1) => scaled(b, 1024, ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'], d);
 const bits = B => scaled(num(B) == null ? null : B * 8, 1000, ['bit/s', 'kbit/s', 'Mbit/s', 'Gbit/s']);
 const bps = B => scaled(B, 1000, ['B/s', 'KB/s', 'MB/s', 'GB/s']);
@@ -46,6 +46,8 @@ function when(v) {
   if (typeof v === 'number') return fmtDT(new Date(v < 1e11 ? v * 1000 : v));
   const us = /^(\d{1,2})\/(\d{1,2})\/(\d{4}) (\d{1,2}):(\d{2})/.exec(v);
   if (us) return `${two(us[2])}.${two(us[1])}.${us[3]}, ${two(us[4])}:${us[5]}`;
+  const loc = /^(\d{4})-(\d\d)-(\d\d)[T ](\d\d:\d\d)(:\d\d)?$/.exec(v);   // ohne Zeitzone: Ortszeit des Geräts, nicht umrechnen
+  if (loc) return `${loc[3]}.${loc[2]}.${loc[1]}, ${loc[4]}`;
   if (/^\d{4}-\d\d-\d\dT/.test(v)) { const d = new Date(v); if (!isNaN(d)) return fmtDT(d); }
   return String(v);
 }
