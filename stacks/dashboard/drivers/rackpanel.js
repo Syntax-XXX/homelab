@@ -12,7 +12,7 @@ module.exports = {
     async function get(p) {
       const r = await request(base + p, { headers: { 'X-API-Key': cfg.key }, timeout: 30000, pin: ctx.pin });
       if (r.status === 401 || r.status === 403) throw new DeviceError('RackPanel lehnt den API-Schlüssel ab', 'auth');
-      let j; try { j = JSON.parse(r.body); } catch { throw new DeviceError('Das ist kein RackPanel'); }
+      let j; try { j = JSON.parse(r.body); } catch {} if (!j || typeof j !== 'object') throw new DeviceError('Das ist kein RackPanel');
       if (r.status !== 200 || !('data' in j)) throw new DeviceError(`RackPanel: ${j.message || 'HTTP ' + r.status}`);
       return j.data;
     }
@@ -26,7 +26,7 @@ module.exports = {
         prev = { t: now, net: s.net || [] };
         const total = m.total ?? null, used = m.used ?? (total != null && m.available != null ? total - m.available : null);
         return { model: ov.model || null, os: ov.os || null, version: ov.version || null, cpuPct: typeof s.cpu === 'number' ? s.cpu : null, mem: { total, used }, temp: ov.cpu_temp || null, uptime: s.uptime ?? null, update: null, net,
-          volumes: (ov.volumes || []).map(v => { const r = (ov.raid || []).find(x => x.mount === v.path); return { id: v.path, status: r && /_/.test(r.status || '') ? 'crit' : 'ok', raid: r?.level || null, fs: v.fs, used: v.used, total: v.size }; }),
+          volumes: (ov.volumes || []).map(v => { const r = (ov.raid || []).find(x => x.mount === v.path); return { id: v.path, status: r && (/_/.test(r.status || '') || r.state === 'inactive') ? 'crit' : 'ok', raid: r?.level || null, fs: v.fs, used: v.used, total: v.size }; }),
           disks: (ov.disks || []).map(d => ({ id: d.name, model: d.model, size: d.size, status: d.standby ? 'off' : 'ok', smart: d.health === false && !d.standby ? 'crit' : d.reallocated > 0 || d.pending > 0 ? 'warn' : 'ok', temp: d.temperature || null })), caps: [], powerOps: [] };
       },
     };
