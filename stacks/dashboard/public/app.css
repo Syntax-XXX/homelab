@@ -178,7 +178,7 @@ dialog form { padding: 18px 20px 8px; } dialog h2 { font-size: 18px; margin-bott
   .btn { min-height: 38px; } .seg button { min-height: 38px; } input, select { min-height: 40px; font-size: 16px; } input[type=checkbox] { min-height: 0; }
   .logs { grid-template-columns: minmax(0, 1fr); height: calc(100dvh - 120px); } .ls { display: none; } .lsel { display: block; padding: 8px 12px 0; } .lsel select { width: 100%; } .lh { padding: 8px 12px; } .lg { display: none; } .lh .s { font-size: 12px; } .lt { flex-basis: 150px; } .lb { padding: 8px 12px; } .lb input { flex-basis: 100%; max-width: none; } .ln { grid-template-columns: 58px minmax(0, 1fr); gap: 8px; padding: 1px 10px; } .ln .lv { display: none; } .lv-warn .t { color: var(--warn); }
   .chart { height: 240px; } .days em { display: none; } .days > div { justify-content: flex-end; } .days span { max-height: 100%; }
-  .two { grid-template-columns: 1fr; } .scheds li { padding: 12px; } .dayset span { width: 40px; height: 40px; } .flt { flex: 1 1 130px; }
+  .dlg-foot .grow { display: none; } .dlg-foot .btn { flex: 1; } #devtest { flex-basis: 100%; } .two { grid-template-columns: 1fr; } .scheds li { padding: 12px; } .dayset span { width: 40px; height: 40px; } .flt { flex: 1 1 130px; }
 }
 @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
 @media (forced-colors: active) { .led, .bar i { forced-color-adjust: none; } }

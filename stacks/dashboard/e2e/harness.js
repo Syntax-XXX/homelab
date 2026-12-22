@@ -111,4 +111,4 @@ async function open(browser, w, { login = false, cdn = 'ok', path: p = '/', widt
 }
 const clean = async pg => { assert.deepEqual(pg.problems, [], 'Fehler in der Browserkonsole'); assert.equal(await pg.evaluate(() => window.__xss), undefined, 'eingeschleustes HTML wurde ausgeführt'); };
 
-module.exports = { start, open, launch, clean, sleep, PASSWORD, XSS, port, playwright };
+module.exports = { start, open, fakeShelly, launch, clean, sleep, PASSWORD, XSS, port, playwright };
