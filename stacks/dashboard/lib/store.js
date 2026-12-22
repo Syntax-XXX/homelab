@@ -15,7 +15,7 @@ module.exports = dir => {
   return {
     dir,
     read(name, fallback) {
-      let raw; try { raw = fs.readFileSync(file(name), 'utf8'); } catch (e) { if (e.code === 'ENOENT') return fallback; throw e; }
+      let raw; try { raw = fs.readFileSync(file(name), 'utf8'); } catch (e) { if (['ENOENT', 'ENOTDIR'].includes(e.code)) return fallback; throw e; }
       try { return JSON.parse(raw); }
       catch (e) { const bad = `${file(name)}.kaputt-${Date.now()}`; let kept = ''; try { fs.renameSync(file(name), bad); kept = ` – gesichert als ${bad}`; } catch (x) { kept = ` – Sicherung fehlgeschlagen: ${x.message}`; } console.error(`${name} ist kein gültiges JSON (${e.message})${kept}`); return fallback; }
     },

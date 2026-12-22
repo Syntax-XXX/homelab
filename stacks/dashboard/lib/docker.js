@@ -1,5 +1,7 @@
 // Docker containers across all hosts (local socket or remote docker-agent), log parsing and live streams.
 const http = require('node:http');
+const { StringDecoder } = require('node:string_decoder');
+const err = (msg, status) => Object.assign(new Error(msg), { status });
 module.exports = ({ state, hosts: DOCKER_HOSTS, agentToken: AGENT_TOKEN, actionToken: ACTION_TOKEN, every, request, urlOpts, protect }) => {
 // ---------- Docker (local socket or remote docker-agent with the same API paths)
 function dockerOpts(host, method, p) {
@@ -8,7 +10,7 @@ function dockerOpts(host, method, p) {
   if (method === 'POST') headers['X-Action-Token'] = ACTION_TOKEN;
   return urlOpts(host.url + p, { method, headers });
 }
-const docker = (host, p, raw, method = 'GET') => request({ ...dockerOpts(host, method, p), timeout: 30000 }).then(b => raw ? b : (b.length ? JSON.parse(b) : null));
+const docker = (host, p, raw, method = 'GET', timeout = 30000) => request({ ...dockerOpts(host, method, p), timeout }).then(b => raw ? b : (b.length ? JSON.parse(b) : null));
 const hostByName = n => DOCKER_HOSTS.find(h => h.name === n);
 
 // ---------- log parsing
@@ -25,15 +27,19 @@ function parseLine(line) {
   return { ts: isNaN(ts) ? Date.now() : ts, msg, level: levelOf(msg) };
 }
 function lineSplitter(tty, onLine) {
-  let buf = Buffer.alloc(0); const partial = { 1: '', 2: '' };
-  const text = (s, stream) => { const parts = (partial[stream] + s).split('\n'); partial[stream] = parts.pop(); for (const l of parts) if (l) onLine(l, stream); };
+  let buf = Buffer.alloc(0); const partial = { 1: '', 2: '' }, dec = { 1: new StringDecoder('utf8'), 2: new StringDecoder('utf8') };   // characters may be cut between two chunks
+  const text = (b, stream) => {
+    const parts = (partial[stream] + dec[stream].write(b)).split('\n'); partial[stream] = parts.pop();
+    if (partial[stream].length > 64e3) { parts.push(partial[stream]); partial[stream] = ''; }   // output without any line break
+    for (const l of parts) if (l) onLine(l, stream);
+  };
   return chunk => {
-    if (tty) return text(chunk.toString('utf8'), 1);
+    if (tty) return text(chunk, 1);
     buf = buf.length ? Buffer.concat([buf, chunk]) : chunk;
     while (buf.length >= 8) {
       const len = buf.readUInt32BE(4);
       if (buf.length < 8 + len) break;
-      text(buf.subarray(8, 8 + len).toString('utf8'), buf[0] === 2 ? 2 : 1);
+      text(buf.subarray(8, 8 + len), buf[0] === 2 ? 2 : 1);
       buf = buf.subarray(8 + len);
     }
   };
@@ -57,7 +63,7 @@ every('docker', 5000, async () => {
   const all = [];
   await Promise.all(DOCKER_HOSTS.map(async host => {
     try {
-      const list = await docker(host, '/containers/json?all=1');
+      const list = (await docker(host, '/containers/json?all=1', false, 'GET', 8000)).filter(c => c.Names?.length);   // a container being removed has no name; a dead host must not hold up the others
       state.hosts[host.name] = { online: true, error: null, ip: host.ip, lastSeen: Date.now() };
       // last known container names per host, so the TV can show "no connection" when the host goes away
       state.hostSnapshot[host.name] = list.map(c => ({ name: c.Names[0].replace(/^\//, ''), image: c.Image })).sort((a, b) => a.name.localeCompare(b.name));
@@ -92,7 +98,8 @@ every('dockerStats', 10000, async () => {
   }));
   // forget stats of containers that no longer exist
   const keys = new Set(state.containers.map(c => c.key));
-  for (const k of Object.keys(statsCache)) if (!keys.has(k)) { delete statsCache[k]; delete statsHist[k]; delete logCache[k]; }
+  for (const m of [statsCache, statsHist, logCache]) for (const k of Object.keys(m)) if (!keys.has(k)) delete m[k];
+  const ids = new Set(state.containers.map(c => c.host + c.id)); for (const k of Object.keys(ttyCache)) if (!ids.has(k)) delete ttyCache[k];
 }, 3000);
 every('logs', 60000, async () => {
   const since = Math.floor(Date.now() / 1000) - 3600;
@@ -119,35 +126,54 @@ every('logs', 60000, async () => {
 
 const isProtected = c => protect.includes(c.key) || protect.includes(c.name);
 async function containerAction(key, op) {
-  if (!['start', 'stop', 'restart'].includes(op)) throw new Error('Ungültige Aktion');
+  if (!['start', 'stop', 'restart'].includes(op)) throw err('Ungültige Aktion', 400);
   const c = state.containers.find(x => x.key === key);
-  if (!c) throw new Error(`Container ${key} nicht gefunden`);
-  if (op !== 'start' && isProtected(c)) throw new Error(`${c.name} ist geschützt (PROTECT_CONTAINERS)`);
-  await docker(hostByName(c.host), `/containers/${c.id}/${op}${op === 'start' ? '' : '?t=20'}`, true, 'POST');
+  if (!c) throw err(`Container ${String(key).slice(0, 80)} nicht gefunden`, 404);
+  if (op !== 'start' && isProtected(c)) throw err(`${c.name} ist geschützt (PROTECT_CONTAINERS)`, 403);
+  await docker(hostByName(c.host), `/containers/${c.id}/${op}${op === 'start' ? '' : '?t=20'}`, true, 'POST', 60000)
+    .catch(e => { let m = null; try { m = JSON.parse(/\{.*\}/s.exec(e.message)[0]).message; } catch {} throw err(m || e.message, 502); });   // not the status of Docker: a 401 of the agent is no logout
   return c;
 }
 
 // ---------- Live log stream (SSE)
-async function streamLogs(req, res, key, tail) {
+const streams = new Set(), MAX_STREAMS = 50;
+// allowed() is asked again with every ping: after a logout the stream must not go on
+async function streamLogs(req, res, key, tail, { allowed = () => true, pingMs = 20000 } = {}) {
   const c = state.containers.find(x => x.key === key);
-  if (!c) { res.writeHead(404); res.end('unknown container'); return; }
-  const host = hostByName(c.host);
-  const tty = await isTty(host, c.id);
-  res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
-  res.write('retry: 3000\n\n');
-  const dreq = http.request({ ...dockerOpts(host, 'GET', `/containers/${c.id}/logs?stdout=1&stderr=1&timestamps=1&follow=1&tail=${tail}`) }, dres => {
-    const split = lineSplitter(tty, (line, stream) => {
+  if (!c) throw err('Container nicht gefunden', 404);
+  if (streams.size >= MAX_STREAMS) throw err('Zu viele offene Log-Ansichten', 429);
+  let dreq = null, dres = null, ping = null, stalled = 0;
+  const cleanup = () => { clearInterval(ping); dreq?.destroy(); streams.delete(finish); };
+  // event "error"/"end" tells the browser why it is over; "retry" lets it come back by itself
+  function finish(event, data = {}) { if (!streams.has(finish)) return; cleanup(); setTimeout(() => { if (!res.writableFinished) res.destroy(); }, 10e3).unref(); res.end(event ? `event: ${event}\ndata: ${JSON.stringify(data)}\n\n` : ''); }
+  streams.add(finish); res.on('close', cleanup); res.on('error', cleanup);
+  let tty; const host = hostByName(c.host);
+  try { tty = await isTty(host, c.id); } catch (e) { cleanup(); throw err(e.message, 502); }
+  if (!streams.has(finish) || res.destroyed) return cleanup();   // browser already gone
+  res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', Connection: 'keep-alive', 'X-Accel-Buffering': 'no', 'X-Content-Type-Options': 'nosniff' });
+  // a browser that reads slower than the container writes: stop reading from Docker instead of filling the memory
+  const write = s => { if (!res.write(s) && !stalled) { stalled = Date.now(); dres?.pause(); } };
+  res.on('drain', () => { stalled = 0; dres?.resume(); });
+  write('retry: 3000\n\n');
+  ping = setInterval(() => {
+    if (!allowed()) return finish('error', { msg: 'Abgemeldet' });
+    if (stalled) { if (Date.now() - stalled > pingMs * 3) { cleanup(); res.destroy(); } return; }
+    write(': ping\n\n');
+  }, pingMs);
+  dreq = http.request(dockerOpts(host, 'GET', `/containers/${c.id}/logs?stdout=1&stderr=1&timestamps=1&follow=1&tail=${tail}`), r => {
+    dres = r;
+    if (r.statusCode !== 200) { r.resume(); return finish('error', { msg: `Docker antwortet mit HTTP ${r.statusCode}` }); }
+    r.on('data', lineSplitter(tty, (line, stream) => {
       const e = parseLine(line);
-      res.write(`data: ${JSON.stringify({ ts: e.ts, level: e.level, msg: e.msg.slice(0, 4000), stderr: stream === 2 })}\n\n`);
-    });
-    dres.on('data', split);
-    dres.on('end', () => { res.write('event: end\ndata: {}\n\n'); res.end(); });
+      if (streams.has(finish)) write(`data: ${JSON.stringify({ ts: e.ts, level: e.level, msg: e.msg.slice(0, 4000), stderr: stream === 2 })}\n\n`);
+    }));
+    r.on('end', () => finish('end'));
+    r.on('error', () => finish('error', { msg: 'Verbindung zu Docker abgebrochen' }));
+    if (stalled) r.pause();
   });
-  dreq.on('error', e => { res.write(`event: error\ndata: ${JSON.stringify({ msg: e.message })}\n\n`); res.end(); });
+  dreq.on('error', e => finish('error', { msg: e.message }));
   dreq.end();
-  const ping = setInterval(() => res.write(': ping\n\n'), 20000);
-  req.on('close', () => { clearInterval(ping); dreq.destroy(); });
 }
 
-return { tailLogs, containerAction, streamLogs, isProtected };
+return { tailLogs, containerAction, streamLogs, isProtected, streams: () => streams.size, closeStreams: () => { for (const f of [...streams]) f(); } };
 };

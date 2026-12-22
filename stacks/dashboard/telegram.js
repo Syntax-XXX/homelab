@@ -1,10 +1,12 @@
 // Telegram bot: alerts + status commands + guarded VM/LXC/container control.
 // Only chats listed in TELEGRAM_CHAT_IDS are served; every state-changing action needs a confirm button.
 const https = require('node:https');
+const http = require('node:http');
 const crypto = require('node:crypto');
 
 module.exports = function startBot(ctx) {
-  const { state, guests, primaryNode, buildServices, guestAction, containerAction, tailLogs, servers, devicePower, token, chatIds, protect } = ctx;
+  const { state, guests, primaryNode, buildServices, guestAction, containerAction, tailLogs, servers, devicePower, token, chatIds, protect, apiHost = 'https://api.telegram.org', settleMs = 120e3 } = ctx;
+  let stopped = false; const timers = [], repeat = (fn, ms) => timers.push(setInterval(() => { try { fn(); } catch (e) { console.error('telegram', e.message); } }, ms));
   const TZ = 'Europe/Berlin';
 
   // ---------- Telegram API
@@ -12,27 +14,50 @@ module.exports = function startBot(ctx) {
   async function api(method, params = {}, timeout = 15000) {
     for (let i = 1; ; i++) {
       try { return await apiOnce(method, params, timeout); }
-      catch (e) { if (e.telegram || i >= 3) throw e; await new Promise(r => setTimeout(r, 1500 * i)); }
+      catch (e) { if (stopped || (e.telegram && !e.retryAfter) || i >= 3) throw e; await new Promise(r => setTimeout(r, e.retryAfter ? Math.min(60, e.retryAfter) * 1000 : 1500 * i)); }   // retryAfter: "too many requests"
     }
   }
   function apiOnce(method, params, timeout) {
     const body = JSON.stringify(params);
     return new Promise((resolve, reject) => {
-      const req = https.request({ host: 'api.telegram.org', family: 4, path: `/bot${token}/${method}`, method: 'POST', timeout,
+      const req = (apiHost.startsWith('https:') ? https : http).request(`${apiHost}/bot${token}/${method}`, { family: 4, method: 'POST', timeout,
         headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) } }, res => {
-        let d = ''; res.on('data', c => d += c);
-        res.on('end', () => { try { const j = JSON.parse(d); j.ok ? resolve(j.result) : reject(Object.assign(new Error(j.description), { telegram: true })); } catch (e) { reject(e); } });
+        let d = ''; res.setEncoding('utf8'); res.on('data', c => d += c); res.on('error', reject);
+        res.on('end', () => { try { const j = JSON.parse(d); j.ok ? resolve(j.result) : reject(Object.assign(new Error(j.description), { telegram: true, code: j.error_code, retryAfter: j.parameters?.retry_after })); } catch (e) { reject(e); } });
       });
       req.on('timeout', () => req.destroy(new Error('telegram timeout'))); req.on('error', reject); req.end(body);
     });
   }
   const esc = s => String(s ?? '').replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
-  const send = (chat, text, kb) => api('sendMessage', { chat_id: chat, text: text.slice(0, 4000), parse_mode: 'HTML', disable_web_page_preview: true, ...(kb ? { reply_markup: { inline_keyboard: kb } } : {}) })
+  // Telegram rejects the whole message if a cut goes through a tag, so only whole lines are kept together
+  function pages(text, max = 4000) {
+    const out = ['']; for (const l of text.split('\n')) { if (out.at(-1).length + l.length + 1 > max && out.at(-1)) out.push(''); out[out.length - 1] += (out.at(-1) ? '\n' : '') + l; }
+    return out.map(p => (p.length > max ? esc(p.replace(/<[^>]*>/g, '').slice(0, max / 5)) : p));
+  }
+  // log lines for <pre>: the newest ones whose escaped form fits
+  function pre(lines, max = 3500) { const out = []; let n = 0; for (const l of lines.slice().reverse()) { const e = esc(l.length > 700 ? l.slice(0, 700) + '…' : l); if ((n += e.length + 1) > max) break; out.unshift(e); } return out.join('\n') || '(leer)'; }
+  const post = async (chat, text, extra = {}) => { const ps = pages(text); for (const [i, p] of ps.entries()) await api('sendMessage', { chat_id: chat, text: p, parse_mode: 'HTML', disable_web_page_preview: true, ...(i === ps.length - 1 ? extra : {}) }); };
+  const send = (chat, text, kb) => post(chat, text, kb ? { reply_markup: { inline_keyboard: kb } } : {})
     .catch(e => console.error('telegram send failed:', e.code || e.name, e.message || (e.errors || []).map(x => x.message).join('; ')));
-  const edit = (chat, msgId, text, kb) => api('editMessageText', { chat_id: chat, message_id: msgId, text: text.slice(0, 4000), parse_mode: 'HTML', disable_web_page_preview: true, reply_markup: { inline_keyboard: kb || [] } })
+  const sendLog = (chat, head, lines) => api('sendMessage', { chat_id: chat, text: `${head}\n<pre>${pre(lines)}</pre>`, parse_mode: 'HTML' }).catch(e => console.error('telegram send failed:', e.message));
+  const edit = (chat, msgId, text, kb) => api('editMessageText', { chat_id: chat, message_id: msgId, text: pages(text).map((p, i, a) => (i === 0 && a.length > 1 ? pages(p, 3900)[0] + '\n… gekürzt' : p))[0], parse_mode: 'HTML', disable_web_page_preview: true, reply_markup: { inline_keyboard: kb || [] } })
     .catch(e => { if (!/not modified/.test(e.message)) console.error('telegram edit', e.message); });
   let muteUntil = 0;
-  const alert = text => { if (Date.now() < muteUntil) return; chatIds.forEach(c => send(c, text)); };
+  // An alarm often comes together with a broken internet line: keep it until Telegram answers again.
+  const outbox = [];
+  const alert = text => { if (Date.now() < muteUntil) return; for (const chat of chatIds) outbox.push({ chat, text, ts: Date.now() }); if (outbox.length > 200) outbox.splice(0, outbox.length - 200); flush(); };
+  let flushing = false;
+  async function flush() {
+    if (flushing) return; flushing = true;
+    try {
+      while (outbox.length && !stopped) {
+        const m = outbox[0], late = Date.now() - m.ts > 120e3;
+        try { await post(m.chat, (late ? `<i>verspätet, von ${new Date(m.ts).toLocaleTimeString('de-DE', { timeZone: TZ })}</i>\n` : '') + m.text); }
+        catch (e) { console.error('telegram alarm:', e.message); if (!e.telegram || e.retryAfter) break; }   // rejected by Telegram itself: repeating does not help
+        const i = outbox.indexOf(m); if (i >= 0) outbox.splice(i, 1);
+      }
+    } finally { flushing = false; }
+  }
 
   // ---------- formatting helpers
   const pct = (u, t) => t ? Math.round(u / t * 100) : 0;
@@ -49,7 +74,9 @@ module.exports = function startBot(ctx) {
     const c = state.containers.find(c => c.key === sv.container);
     return c ? ctrStatus(c) : 'unknown';
   }
-  const findContainer = q => { q = q.toLowerCase(); return state.containers.find(c => c.key.toLowerCase() === q) || state.containers.find(c => c.name.toLowerCase() === q) || state.containers.find(c => c.name.toLowerCase().includes(q)); };
+  // callback_data holds 64 bytes at most; a cut name would not be found again
+  const ref = c => (Buffer.byteLength(c.key) <= 48 ? c.key : '#' + crypto.createHash('sha256').update(c.key).digest('hex').slice(0, 20));
+  const findContainer = q => { if (q.startsWith('#')) return state.containers.find(c => ref(c) === q); q = q.toLowerCase(); return state.containers.find(c => c.key.toLowerCase() === q) || state.containers.find(c => c.name.toLowerCase() === q) || state.containers.find(c => c.name.toLowerCase().includes(q)); };
   const findGuest = q => guests().find(g => String(g.vmid) === q) || guests().find(g => (g.name || '').toLowerCase() === q.toLowerCase());
 
   // ---------- views
@@ -112,7 +139,7 @@ module.exports = function startBot(ctx) {
     const text = '<b>📦 Container</b>\n' + Object.entries(byHost).map(([h, cs]) => `\n<b>${esc(h)}</b>\n` + cs.map(c =>
       `${icon(ctrStatus(c))} ${esc(c.name)}${c.stats && c.state === 'running' ? ` · ${(c.stats.cpu * 100).toFixed(1)}% · ${Math.round(c.stats.mem / 2 ** 20)} MiB` : ` · ${esc(c.state)}`}${c.logs?.errors ? ` · ❗${c.logs.errors}` : ''}`).join('\n')).join('\n');
     const kb = []; const cs = state.containers;
-    for (let i = 0; i < cs.length; i += 3) kb.push(cs.slice(i, i + 3).map(c => ({ text: `${icon(ctrStatus(c))} ${c.name}`.slice(0, 24), callback_data: `c:${c.key}`.slice(0, 64) })));
+    for (let i = 0; i < cs.length; i += 3) kb.push(cs.slice(i, i + 3).map(c => ({ text: `${icon(ctrStatus(c))} ${c.name}`.slice(0, 24), callback_data: `c:${ref(c)}` })));
     kb.push([{ text: '🔄 Aktualisieren', callback_data: 'ctrs' }]);
     return [text, kb];
   }
@@ -124,9 +151,9 @@ module.exports = function startBot(ctx) {
       (isProt ? '\n🔒 <i>Geschützt – das ist der Bot selbst</i>' : '');
     const kb = [];
     if (!isProt) kb.push(c.state === 'running'
-      ? [{ text: '🔁 Neustart', callback_data: `ca:restart:${c.key}`.slice(0, 64) }, { text: '⏹ Stoppen', callback_data: `ca:stop:${c.key}`.slice(0, 64) }]
-      : [{ text: '▶️ Starten', callback_data: `ca:start:${c.key}`.slice(0, 64) }]);
-    kb.push([{ text: '📜 Logs', callback_data: `cl:${c.key}`.slice(0, 64) }, { text: '🔄', callback_data: `c:${c.key}`.slice(0, 64) }, { text: '⬅️ Alle', callback_data: 'ctrs' }]);
+      ? [{ text: '🔁 Neustart', callback_data: `ca:restart:${ref(c)}` }, { text: '⏹ Stoppen', callback_data: `ca:stop:${ref(c)}` }]
+      : [{ text: '▶️ Starten', callback_data: `ca:start:${ref(c)}` }]);
+    kb.push([{ text: '📜 Logs', callback_data: `cl:${ref(c)}` }, { text: '🔄', callback_data: `c:${ref(c)}` }, { text: '⬅️ Alle', callback_data: 'ctrs' }]);
     return [text, kb];
   }
   function issuesText() {
@@ -195,6 +222,7 @@ Alarme kommen automatisch: Service down/up, Node offline, Quorum, Container abge
   const pending = new Map(); // nonce -> {kind, op, target, exp}
   function ask(chat, msgId, kind, op, target, label) {
     const nonce = crypto.randomBytes(6).toString('hex');
+    for (const [k, p] of pending) if (p.exp < Date.now()) pending.delete(k);
     pending.set(nonce, { kind, op, target, exp: Date.now() + 120000 });
     return edit(chat, msgId, `❓ <b>${esc(label)}</b>\n\nWirklich ausführen? (gilt 2 Minuten)`, [[{ text: '✅ Ja, ausführen', callback_data: `ok:${nonce}` }, { text: '✖️ Abbrechen', callback_data: `no:${kind}:${target}`.slice(0, 64) }]]);
   }
@@ -219,8 +247,8 @@ Alarme kommen automatisch: Service down/up, Node offline, Quorum, Container abge
         const c = args[0] && findContainer(args[0]); if (!c) return send(chat, 'Benutzung: /logs &lt;container&gt; [zeilen]');
         const n = Math.min(80, Math.max(5, parseInt(args[1] || '25', 10) || 25));
         const lines = await tailLogs(c, n);
-        const body = lines.map(l => `${new Date(l.ts).toLocaleTimeString('de-DE', { timeZone: TZ })} ${l.level === 'error' ? '❗' : l.level === 'warn' ? '⚠' : ' '} ${l.msg}`).join('\n');
-        return send(chat, `📜 <b>${esc(c.name)}</b> – letzte ${lines.length} Zeilen\n<pre>${esc(body.slice(-3600)) || '(leer)'}</pre>`);
+        const body = lines.map(l => `${new Date(l.ts).toLocaleTimeString('de-DE', { timeZone: TZ })} ${l.level === 'error' ? '❗' : l.level === 'warn' ? '⚠' : ' '} ${l.msg}`);
+        return sendLog(chat, `📜 <b>${esc(c.name)}</b> – letzte ${lines.length} Zeilen`, body);
       }
       case '/issues': return send(chat, issuesText());
       case '/services': return send(chat, servicesText());
@@ -244,7 +272,7 @@ Alarme kommen automatisch: Service down/up, Node offline, Quorum, Container abge
       else if (d.startsWith('c:')) { const c = findContainer(d.slice(2)); if (c) { const [t, kb] = containerView(c); await edit(chat, msgId, t, kb); } else toast = 'Container existiert nicht mehr'; }
       else if (d.startsWith('cl:')) {
         const c = findContainer(d.slice(3));
-        if (c) { const lines = await tailLogs(c, 25); await send(chat, `📜 <b>${esc(c.name)}</b>\n<pre>${esc(lines.map(l => `${new Date(l.ts).toLocaleTimeString('de-DE', { timeZone: TZ })} ${l.msg}`).join('\n').slice(-3600)) || '(leer)'}</pre>`); }
+        if (c) { const lines = await tailLogs(c, 25); await sendLog(chat, `📜 <b>${esc(c.name)}</b>`, lines.map(l => `${new Date(l.ts).toLocaleTimeString('de-DE', { timeZone: TZ })} ${l.msg}`)); }
       }
       else if (d.startsWith('ga:')) {
         const [, op, vmid] = d.split(':'); const g = findGuest(vmid);
@@ -256,7 +284,7 @@ Alarme kommen automatisch: Service down/up, Node offline, Quorum, Container abge
         const [, op, ...rest] = d.split(':'); const c = findContainer(rest.join(':'));
         if (!c) toast = 'Container nicht gefunden';
         else if (protect.containers.includes(c.key) || protect.containers.includes(c.name)) toast = 'Geschützt';
-        else await ask(chat, msgId, 'c', op, c.key, `${OPS_DE[op]}: Container ${c.name} (${c.host})`);
+        else await ask(chat, msgId, 'c', op, ref(c), `${OPS_DE[op]}: Container ${c.name} (${c.host})`);
       }
       else if (d.startsWith('no:')) {
         const [, kind, ...rest] = d.split(':'); const target = rest.join(':');
@@ -277,29 +305,36 @@ Alarme kommen automatisch: Service down/up, Node offline, Quorum, Container abge
           await edit(chat, msgId, `✅ <b>${OPS_DE[p.op]}</b> für ${esc(r.guest.name)} (${p.target}) gestartet.\nStatus aktualisiert sich in ein paar Sekunden.`, [[{ text: '🔄 Status', callback_data: `g:${p.target}` }, { text: '⬅️ Alle Gäste', callback_data: 'vms' }]]);
         } else {
           const c = await containerAction(p.target, p.op, chat);
-          await edit(chat, msgId, `✅ Container <b>${esc(c.name)}</b>: ${OPS_DE[p.op]} erledigt.`, [[{ text: '🔄 Status', callback_data: `c:${c.key}`.slice(0, 64) }, { text: '⬅️ Alle', callback_data: 'ctrs' }]]);
+          await edit(chat, msgId, `✅ Container <b>${esc(c.name)}</b>: ${OPS_DE[p.op]} erledigt.`, [[{ text: '🔄 Status', callback_data: `c:${ref(c)}` }, { text: '⬅️ Alle', callback_data: 'ctrs' }]]);
         }
       }
     } catch (e) { toast = 'Fehler: ' + e.message.slice(0, 150); await send(chat, '❌ ' + esc(e.message)); }
     api('answerCallbackQuery', { callback_query_id: q.id, text: toast }).catch(() => {});
   }
 
-  let offset = 0;
+  let offset = 0, pollFails = 0, pollError = '';
   async function pollLoop() {
     try {
       const updates = await api('getUpdates', { offset, timeout: 50, allowed_updates: ['message', 'callback_query'] }, 65000);
       for (const u of updates) {
+        if (stopped) return;
         offset = u.update_id + 1;
         try { if (u.message) await onMessage(u.message); else if (u.callback_query) await onCallback(u.callback_query); }
         catch (e) { console.error('telegram handler', e.message); }
       }
-      setImmediate(pollLoop);
-    } catch (e) { console.error('telegram poll', e.message); setTimeout(pollLoop, 5000); }
+      pollFails = 0; pollError = '';
+      if (!stopped) setImmediate(pollLoop);
+    } catch (e) {
+      if (stopped) return;
+      // wrong token or a second bot with the same token lasts: do not write the same line every 5 s
+      if (e.message !== pollError) console.error('telegram poll', pollError = e.message, e.code === 401 ? '– TELEGRAM_TOKEN prüfen' : e.code === 409 ? '– derselbe Token wird noch von einem anderen Programm benutzt' : '');
+      setTimeout(pollLoop, Math.min(300e3, 5000 * 2 ** Math.min(6, pollFails++)));
+    }
   }
 
   // ---------- alert engine (diffs the dashboard state every 15 s)
   const prev = { nodes: {}, kuma: {}, ctr: {}, guests: {}, quorate: null, smart: {}, hot: {}, errs: {}, bmc: {} };
-  let primed = false;
+  let primed = false; const startedAt = Date.now();
   const hotSince = {};
   function sustained(key, cond, minutes, onFire, onClear) {
     if (cond) { hotSince[key] ??= Date.now(); if (!prev.hot[key] && Date.now() - hotSince[key] >= minutes * 60000) { prev.hot[key] = true; onFire(); } }
@@ -377,14 +412,15 @@ Alarme kommen automatisch: Service down/up, Node offline, Quorum, Container abge
     }
     if (hostsOk) for (const k of Object.keys(prev.ctr)) if (!state.containers.some(c => c.key === k)) { out.push(`🗑 Container <b>${esc(k)}</b> wurde entfernt`); delete prev.ctr[k]; }
     // only prime once real data is in, so restarts don't spam
-    if (!primed && primaryNode() && state.containers.length && Object.keys(state.kuma).length) { primed = true; console.log('telegram: alerts armed'); }
+    // (whoever has no Proxmox or no Uptime Kuma still gets alarms, after two minutes)
+    if (!primed && ((primaryNode() && state.containers.length && Object.keys(state.kuma).length) || Date.now() - startedAt > settleMs)) { primed = true; console.log('telegram: alerts armed'); }
     if (out.length) alert(out.join('\n'));
   }
-  setInterval(checkAlerts, 15000);
+  repeat(() => { checkAlerts(); flush(); }, ctx.checkMs || 15000);
 
   // daily summary at 08:00 Berlin time
   let lastDaily = '';
-  setInterval(() => {
+  repeat(() => {
     const now = new Date(), day = now.toLocaleDateString('de-DE', { timeZone: TZ });
     const hm = now.toLocaleTimeString('de-DE', { timeZone: TZ, hour: '2-digit', minute: '2-digit' });
     if (hm === '08:00' && lastDaily !== day) { lastDaily = day; chatIds.forEach(c => send(c, '☀️ <b>Guten Morgen!</b>\n\n' + statusText())); }
@@ -398,6 +434,8 @@ Alarme kommen automatisch: Service down/up, Node offline, Quorum, Container abge
   ] }).catch(e => console.error('setMyCommands', e.code || '', e.message));
   pollLoop();
   // startup notice is silent (no ping/vibration) – restarts happen e.g. during updates at night
-  setTimeout(() => chatIds.forEach(c => api('sendMessage', { chat_id: c, text: ('🤖 <b>Selfhost-Bot ist online.</b>\n\n' + statusText() + '\n\n/help zeigt alle Befehle.').slice(0, 4000), parse_mode: 'HTML', disable_web_page_preview: true, disable_notification: true }).catch(e => console.error('telegram startup', e.message))), 25000);
+  timers.push(setTimeout(() => chatIds.forEach(c => post(c, '🤖 <b>Selfhost-Bot ist online.</b>\n\n' + statusText() + '\n\n/help zeigt alle Befehle.', { disable_notification: true }).catch(e => console.error('telegram startup', e.message))), 25000));
+  if (!chatIds.length || chatIds.some(Number.isNaN)) console.warn('TELEGRAM_CHAT_IDS ist leer oder enthält keine Zahl – der Bot antwortet dort niemandem');
   console.log('telegram bot started for chats', chatIds.join(','));
+  return { stop() { stopped = true; timers.forEach(clearInterval); }, _test: { pages, pre, checkAlerts, outbox, flush, statusText } };
 };
