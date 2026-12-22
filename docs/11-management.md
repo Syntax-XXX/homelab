@@ -26,6 +26,7 @@ Die Geräte stehen danach in `data/devices.json`, **mit Passwörtern im Klartext
 - Als Adresse die **IP des iLO** eintragen, nicht die des Servers. Am besten im Router fest vergeben, sonst wechselt sie per DHCP.
 - Lege im iLO einen eigenen Benutzer an. Nötig sind *Login*, *Virtual Power and Reset* und für ISO-Dateien *Virtual Media*; der iLO-Neustart braucht *Configure iLO Settings*.
 - Das Passwort darf kein `"` enthalten.
+- Spiele vorher die letzte iLO-Firmware ein. Sehr alte Stände bieten nur Verschlüsselungen an, die auch das Dashboard ablehnt.
 - Virtuelle CD und Watt-Werte brauchen je nach Modell eine *iLO-Advanced*-Lizenz.
 - iLO 3 spricht nur TLS 1.0. Moderne Browser lehnen das ab, das Dashboard kann es trotzdem.
 
@@ -33,9 +34,35 @@ Die Geräte stehen danach in `data/devices.json`, **mit Passwörtern im Klartext
 
 „IPMI over LAN“ muss im BMC eingeschaltet sein. Der bisherige Weg über `BMC_HOST` in `dashboard.env` geht weiter.
 
+- Lege im BMC einen eigenen Benutzer für das Dashboard an. Zum Schalten braucht er mindestens das Recht *Operator*; wähle dann beim Gerät unter *Rechte* auch „Operator“.
+- IPMI erlaubt höchstens 16 Zeichen für den Benutzer und 20 für das Passwort. Längere lehnt das Dashboard beim Speichern ab.
+- Der Zustand der Netzteile wird alle 5 Minuten gelesen, die übrigen Sensoren häufiger.
+
+### Redfish
+
+Meldet ein Controller mehrere Systeme (Blade- oder Mehrknoten-Gehäuse), trage die *System-ID* ein. Das Dashboard rät hier nicht, welcher Server gemeint ist, sondern zeigt die gefundenen IDs in der Fehlermeldung.
+
+### Schaltsteckdosen
+
+Als Adresse nur IP oder Namen eintragen, ohne `http://`. Antwortet eine Tasmota-Steckdose, ohne geschaltet zu haben, erscheint ein Fehler. Shelly und Tasmota sprechen unverschlüsseltes HTTP; bei Tasmota steht das Passwort sogar in der Adresse der Anfrage. Beides gehört nur ins eigene LAN.
+
+### SNMP
+
+- v1 und v2c übertragen die Community im Klartext. Nimm v3 mit Passwort **und** Schlüssel, wenn das Gerät es kann. Beide brauchen mindestens 8 Zeichen.
+- Lesezugriff genügt, das Dashboard schreibt nie.
+- „Keine SNMP-Antwort“ kann auch eine falsche Community oder ein falscher v3-Schlüssel sein: Geräte antworten darauf gar nicht.
+
+### Synology
+
+- Lege einen eigenen Benutzer in der Gruppe *administrators* an, **ohne** zweiten Faktor. Ein Konto mit 2FA kann das Dashboard nicht benutzen.
+- Ist die automatische Blockierung an, trage die IP des Dashboards unter *Systemsteuerung → Sicherheit* in die Liste der erlaubten Adressen ein.
+- Eine laufende Abfrage kann verhindern, dass die Platten in den Ruhezustand gehen.
+
 ### Wake-on-LAN
 
 Ein Container kann kein Magic Packet ins LAN senden. Deshalb schickt es der Stats-Agent eines eingeschalteten Knotens. Dafür `host/agent/agent.py` auf den Knoten **aktualisieren** und `selfhost-dash-agent` neu starten.
+
+Das Paket geht nur ins eigene LAN-Segment. Ob es ankam, meldet kein Gerät zurück: „gesendet“ heißt nicht „eingeschaltet“. Trage deshalb zusätzlich die IP des Rechners ein, dann zeigt das Dashboard, ob er antwortet.
 
 ## Schutz vor Fehlbedienung
 
@@ -106,4 +133,6 @@ module.exports = {
 cd stacks/dashboard && node --test
 ```
 
-Die Tests simulieren ein iLO 3 (TLS 1.0, zerstückelte XML-Antworten), Redfish, Shelly, Tasmota, RackPanel und Docker. Sie brauchen `openssl` und kein echtes Gerät.
+Die Tests simulieren ein iLO 3 (TLS 1.0, zerstückelte XML-Antworten), IPMI, Redfish, Shelly, Tasmota, SNMP, Synology, RackPanel und Docker. Sie brauchen `openssl` und kein echtes Gerät. Die Treiber-Tests allein: `node --test test/driver-*.test.js`.
+
+Sie ersetzen keinen Versuch am echten Gerät. Prüfe nach dem Einrichten einmal: Werte plausibel? Zeigt das Dashboard „aus“, wenn der Server aus ist? Teste das Schalten zuerst an einem Server, der ausfallen darf.

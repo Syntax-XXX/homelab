@@ -44,7 +44,7 @@ Leerlauf ~160–230 W ≈ 5–6 ct/h. Der Stromzähler im Dashboard (`/strom`) z
 - ARMv5, 1 Kern, 512 MB, DSM 6.2.4 (letzte Version) → **kein Docker, kein CasaOS**
 - NFS-Durchsatz ~30–35 MB/s (CPU-limitiert)
 - Optimieren: Universal Search (SynoFinder) und AFP abschalten
-- DSM-API fürs Dashboard (Login: `SYNO.API.Auth`, Werte: `SYNO.Core.System.Utilization`, `SYNO.Storage.CGI.Storage`)
+- Ins Dashboard einbinden: [Server und Geräte verwalten](11-management.md#synology)
 - Für mehr Tempo lohnt nur neue Hardware (x86 + TrueNAS/OMV)
 
 ## HP ProDesk 405 G4 (pve2)
