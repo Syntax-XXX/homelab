@@ -49,6 +49,12 @@ test('Synology: falsches Passwort, 2FA und gesperrte IP kosten genau einen Versu
 
 test('Synology: Aktualisierungsprüfung darf scheitern', async t => { const m = await dsm(t); m.error['SYNO.Core.Upgrade.Server'] = 5200; assert.equal((await m.dev().poll()).update, null); });
 
+test('RackPanel: ausgefallene Platte im RAID, auch ohne eigenen Einhängepunkt', async t => {
+  const raid = [{ name: 'md2', level: 'raid5', state: 'active', status: '[4/3] [UUU_]', mount: '/data' }, { name: 'md3', level: 'raid1', state: 'active', status: '[2/1] [U_]', mount: '' }, { name: 'md4', level: 'raid1', state: 'active', status: '[2/2] [UU]', mount: '' }];
+  const srv = http.createServer((q, r) => J(r, { code: 200, message: 'ok', data: q.url === '/api/overview' ? { model: 'NAS', volumes: [{ path: '/data', fs: 'ext4', size: 10, used: 5 }, { path: '/', fs: 'ext4', size: 4, used: 1 }], raid } : { cpu: 1, mem: {}, net: null, uptime: 9 } })); await new Promise(k => srv.listen(0, '127.0.0.1', k)); t.after(() => srv.close());
+  const s = await require('../drivers/rackpanel').create({ url: `http://127.0.0.1:${srv.address().port}`, key: 'rp_x' }, {}).poll(); assert.deepEqual(s.volumes.map(v => [v.id, v.status]), [['/data', 'crit'], ['/', 'ok'], ['md3', 'crit']]);
+});
+
 test('RackPanel: Fehlerantworten', async t => {
   let answer = [200, null]; const srv = http.createServer((q, r) => J(r, answer[1], answer[0])); await new Promise(k => srv.listen(0, '127.0.0.1', k)); t.after(() => srv.close());
   const d = require('../drivers/rackpanel').create({ url: `http://127.0.0.1:${srv.address().port}`, key: 'rp_x' }, {});

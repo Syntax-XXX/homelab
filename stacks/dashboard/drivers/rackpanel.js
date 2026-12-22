@@ -16,6 +16,7 @@ module.exports = {
       if (r.status !== 200 || !('data' in j)) throw new DeviceError(`RackPanel: ${j.message || 'HTTP ' + r.status}`);
       return j.data;
     }
+    const broken = r => /_/.test(r.status || '') || r.state === 'inactive';          // "[4/3] [UUU_]"
     let ov = null, ovAt = 0, prev = null;
     return {
       interval: 20, mgmtUrl: base + '/',
@@ -26,7 +27,9 @@ module.exports = {
         prev = { t: now, net: s.net || [] };
         const total = m.total ?? null, used = m.used ?? (total != null && m.available != null ? total - m.available : null);
         return { model: ov.model || null, os: ov.os || null, version: ov.version || null, cpuPct: typeof s.cpu === 'number' ? s.cpu : null, mem: { total, used }, temp: ov.cpu_temp || null, uptime: s.uptime ?? null, update: null, net,
-          volumes: (ov.volumes || []).map(v => { const r = (ov.raid || []).find(x => x.mount === v.path); return { id: v.path, status: r && (/_/.test(r.status || '') || r.state === 'inactive') ? 'crit' : 'ok', raid: r?.level || null, fs: v.fs, used: v.used, total: v.size }; }),
+          volumes: (ov.volumes || []).map(v => { const r = (ov.raid || []).find(x => x.mount === v.path); return { id: v.path, status: r && broken(r) ? 'crit' : 'ok', raid: r?.level || null, fs: v.fs, used: v.used, total: v.size }; })
+            // a degraded array under LVM or encryption has no mount point of its own, but must not go unnoticed
+            .concat((ov.raid || []).filter(r => broken(r) && !(ov.volumes || []).some(v => v.path === r.mount)).map(r => ({ id: r.name, status: 'crit', raid: r.level || null, fs: null, used: null, total: null }))),
           disks: (ov.disks || []).map(d => ({ id: d.name, model: d.model, size: d.size, status: d.standby ? 'off' : 'ok', smart: d.health === false && !d.standby ? 'crit' : d.reallocated > 0 || d.pending > 0 ? 'warn' : 'ok', temp: d.temperature || null })), caps: [], powerOps: [] };
       },
     };
