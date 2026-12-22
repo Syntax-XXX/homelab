@@ -26,7 +26,7 @@ function tlsConnect({ host, port, timeout, legacy, pin }) {
         const known = pin?.get();
         if (!fp) { s.destroy(); return reject(new DeviceError('Gegenstelle zeigt kein Zertifikat', 'cert')); }
         if (known && known !== fp) { s.destroy(); return reject(new DeviceError('TLS-Zertifikat hat sich geändert – unter „Geräte“ prüfen und bestätigen', 'cert', { certChanged: { old: known, new: fp } })); }
-        if (!known) pin?.set(fp);
+        if (!known) { try { pin?.set(fp); } catch (e) { s.destroy(); return reject(e); } }   // an exception in here would end the process
       }
       resolve(s);
     });
