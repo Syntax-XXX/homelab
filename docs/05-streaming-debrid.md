@@ -47,7 +47,7 @@ docker compose up -d
 
 ## Streamfilter
 
-`stacks/streaming/streamfilter/server.js` – 30 Zeilen Node, keine Abhängigkeiten. Er reicht alle Anfragen an AIOStreams durch, filtert aber bei `/stream/…` alle Einträge ohne ⚡ im Namen heraus. Ergebnis z. B. South Park S01E01: **118 → 31 Streams, alle sofort abspielbar**.
+`stacks/streaming/streamfilter/server.js` – ein kleines Node-Programm ohne Abhängigkeiten. Er reicht GET-Anfragen an AIOStreams durch (konfiguriert wird direkt auf Port 3100), filtert aber bei `/stream/…` alle Einträge ohne ⚡ im Namen heraus. Ergebnis z. B. South Park S01E01: **118 → 31 Streams, alle sofort abspielbar**.
 
 Anderes Kriterium? `KEEP` als Regex setzen, z. B. `KEEP="⚡.*(1080p|2160p)"`.
 

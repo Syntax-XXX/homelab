@@ -5,8 +5,16 @@ services:
     image: release-center:local
     container_name: release-center
     restart: unless-stopped
+    init: true
+    stop_grace_period: 30s   # laufenden Push noch abschließen
+    # gleicher Benutzer wie der Workspace, sonst lassen sich ./data und .review/ nicht schreiben
+    user: "${PUID:-1000}:${PGID:-1000}"
     env_file: release-center.env
-    mem_limit: 256m
+    mem_limit: 512m
+    read_only: true
+    tmpfs: ["/tmp:size=64m,mode=1777"]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
     volumes:
       - ./data:/data
       - ${GIT_STORAGE:-/srv/git}/workspace:/workspace   # Befunde landen als .review/REVIEW.md im Projektordner

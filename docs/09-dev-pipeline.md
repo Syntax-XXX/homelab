@@ -50,7 +50,7 @@ FORGEJO_URL=http://192.168.1.21:3300 RUNNER_TOKEN=… ./setup-runner.sh
 ```
 
 Labels: `debian` (node:22-bookworm, hat gcc/make/python), `ubuntu-latest` (GitHub-kompatibles Image), `docker`.
-Jeder Job bekommt `/builds` (= NAS-Ordner) gemountet und den Docker-Socket (für `docker build`).
+Jeder Job bekommt `/builds` (= NAS-Ordner) gemountet und den Docker-Socket (für `docker build`). Damit ist jeder Workflow praktisch root auf dem Runner: eigenen LXC/VM dafür nehmen und nur eigene Repos bauen lassen.
 
 ### Beispiel-Workflow
 
@@ -77,10 +77,10 @@ Kleines Node-Programm (+ git + gitleaks im Image):
 
 1. fragt Forgejo jede Minute nach **fertigen Builds**
 2. prüft den Stand, der gepusht würde:
-   - **gitleaks** – findet Passwörter/Tokens/Keys
+   - **gitleaks** – findet Passwörter/Tokens/Keys, in den Dateien **und** in allen Commits, die GitHub noch nicht hat. Schlägt der Scan fehl, gilt der Build als „nicht geprüft“, nie als sauber
    - **KI-Review** über Groq (kostenlos, Modell `openai/gpt-oss-120b`) – Secrets, Sicherheitslücken, Bugs, „bereit zum Veröffentlichen?“ → Urteil ✅ / ⚠️ / ⛔ mit Fundstellen
 3. schickt eine Telegram-Nachricht
-4. Web-Oberfläche `http://release.local`: **„Auf GitHub pushen“** legt das Repo bei Bedarf an (privat/öffentlich wählbar) und pusht genau den geprüften Commit
+4. Web-Oberfläche `http://release.local`: **„Auf GitHub pushen“** legt das Repo bei Bedarf an (privat/öffentlich wählbar) und pusht genau den geprüften Commit (Tags nur, wenn sie in dessen Historie liegen)
 
 Einrichtung:
 
@@ -90,7 +90,17 @@ Einrichtung:
 | `GROQ_API_KEY` | https://console.groq.com/keys (kostenlos) |
 | `GITHUB_USER` / `GITHUB_TOKEN` | GitHub → Settings → Developer settings → **Fine-grained token**, Repository access „All repositories“, Permissions: *Administration* + *Contents* = Read and write |
 
-Bei gitleaks-Treffern oder ⛔ fragt die Oberfläche extra nach, bevor gepusht wird.
+| `UI_USER` / `UI_PASSWORD` | Anmeldung für die Oberfläche (setup.sh erzeugt ein Passwort). Ohne Passwort ist sie nur lesbar |
+
+Bei gitleaks-Treffern, ⛔ oder fehlendem Scan verlangt der Server eine ausdrückliche Bestätigung („trotzdem pushen“), im Web wie in Telegram. Treffer „nur in der Historie“ verschwinden erst, wenn die Historie bereinigt ist (z. B. `git filter-repo`) – und das betroffene Passwort gehört in jedem Fall gewechselt.
+
+Betrieb:
+
+- Der Container läuft als `PUID:PGID` aus `.env` und braucht Schreibrecht auf `stacks/release-center/data` und `${GIT_STORAGE}/workspace` (setup.sh legt beides an).
+- `data/state.json` weiß, welcher Commit zuletzt auf GitHub ging – mitsichern. `data/cache` ist nur Zwischenspeicher.
+- Aktualisieren: `git pull && docker compose up -d --build`. Unterbrochene Prüfungen laufen nach dem Neustart weiter.
+
+> **Update von einer Version vor Dezember 2026:** Dort lief der Secret-Scan nie wirklich (gitleaks konnte seinen Bericht nicht schreiben, angezeigt wurde „keine Secrets“). Wartende Builds prüft das Release-Center nach dem Update selbst neu. **Schon veröffentlichte Repos bitte einmal von Hand prüfen:** `docker run --rm -v "$PWD:/r" ghcr.io/gitleaks/gitleaks:v8.28.0 git /r` im Klon des Repos.
 
 ## 4. Telegram-Bot (eigener Bot nur für Builds)
 
