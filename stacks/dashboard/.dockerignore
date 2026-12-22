@@ -1,0 +1,9 @@
+# nur das, was das Dockerfile kopiert – vor allem nie dashboard.env und data/ (Passwörter)
+*
+!server.js
+!telegram.js
+!overrides.json
+!bookmarks.json
+!lib
+!drivers
+!public

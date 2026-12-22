@@ -74,7 +74,7 @@ async function guestAction(vmid, op) {
   const node = state.nodes[g.node]?.online ? state.nodes[g.node] : primaryNode();
   if (!node) throw err('Kein Proxmox-Knoten erreichbar', 502);
   const res = await agentPost(node.name, '/guest', { vmid: g.vmid, type: g.type, op, node: g.node });
-  return { guest: g, task: res.task };
+  return { guest: g, task: res.task, pending: !!res.pending };   // pending: accepted, still running after 30 s
 }
 return { primaryNode, guests, guestAction, agentPost };
 };

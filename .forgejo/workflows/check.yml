@@ -3,9 +3,14 @@ on:
   push:
   workflow_dispatch:
 
+# nur lesen: der Job schreibt nichts ins Repo zurück
+permissions:
+  contents: read
+
 jobs:
   check:
     runs-on: debian
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
@@ -26,12 +31,30 @@ jobs:
           PY
 
       - name: Shell-Skripte prüfen
-        run: for f in setup.sh presets/*.sh host/*/*.sh; do bash -n "$f" && echo "ok   $f"; done
+        run: for f in setup.sh presets/*.sh host/*/*.sh; do bash -n "$f" || exit 1; echo "ok   $f"; done
 
       - name: Dashboard testen
         run: |
-          command -v node >/dev/null || { echo "kein node – übersprungen"; exit 0; }
-          cd stacks/dashboard && node --test
+          # ohne node bricht der Schritt ab: ungetestet darf nicht wie bestanden aussehen
+          node --version
+          command -v openssl >/dev/null || { apt-get update -qq && apt-get install -y -qq openssl >/dev/null; }
+          cd stacks/dashboard
+          for f in server.js telegram.js lib/*.js drivers/*.js public/*.js; do node --check "$f" || exit 1; done
+          node --test test/*.test.js
+
+      - name: Skripte und setup.sh testen
+        run: |
+          for f in stacks/cloud/*.sh stacks/cloud/postgres-init/*.sh host/kiosk/kiosk-display host/avahi/avahi-alias; do bash -n "$f" || exit 1; done
+          command -v openssl >/dev/null || { apt-get update -qq && apt-get install -y -qq openssl >/dev/null; }
+          tests/setup-test.sh
+
+      - name: Agents testen
+        run: python3 -W ignore -m unittest discover -s host/agent/test
+
+      - name: Release-Center und Streamfilter testen
+        run: |
+          (cd stacks/release-center && node --test)
+          (cd stacks/streaming && node --test)
 
       - name: Keine echten Secrets in .env.example
         run: |
@@ -41,7 +64,6 @@ jobs:
 
       # Paket mit Doku + Stacks auf die NAS legen (nur wenn der Runner /builds hat)
       - name: Paket auf NAS ablegen
-        if: ${{ always() }}
         run: |
           [ -d /builds ] || { echo "kein /builds – übersprungen"; exit 0; }
           ZIEL="/builds/${GITHUB_REPOSITORY#*/}/$(date +%Y-%m-%d_%H-%M)_${GITHUB_SHA::7}"

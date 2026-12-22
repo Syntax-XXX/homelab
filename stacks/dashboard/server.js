@@ -185,7 +185,7 @@ async function route(req, res, u) {
   if (p === '/api/devices') return json(res, 200, { ok: true, id: await audited(who, 'device save', b.id, async () => devices.put(b)) });
   if (p === '/api/devices/test') return json(res, 200, { ok: true, ...await devices.test(b) });
   let g = /^\/api\/guests\/(\d{3,9})$/.exec(p);
-  if (g) { if (b.op === 'stop') confirmed(b, g[1]); const r = await audited(who, `guest ${OP_TEXT(b.op)}`, g[1], () => pve.guestAction(g[1], b.op)); return json(res, 200, { ok: true, task: r.task }); }
+  if (g) { if (b.op === 'stop') confirmed(b, g[1]); const r = await audited(who, `guest ${OP_TEXT(b.op)}`, g[1], () => pve.guestAction(g[1], b.op)); return json(res, 200, { ok: true, task: r.task, pending: r.pending }); }
   g = /^\/api\/devices\/([a-z0-9-]{1,32})\/(power|uid|boot|media|reset|delete|trust)$/.exec(p);
   if (!g) throw fail(404, 'Nicht gefunden');
   const [, id, what] = g, act = (name, fn) => audited(who, name, id, fn).then(() => json(res, 200, { ok: true }));

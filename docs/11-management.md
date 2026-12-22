@@ -16,8 +16,9 @@ Das Dashboard schaltet und überwacht beliebig viele Geräte. Jeder Hardware-Typ
 ## Einrichten
 
 1. In `dashboard.env` ein `ADMIN_PASSWORD` setzen (`setup.sh` erzeugt eins). Ohne Passwort ist das Dashboard nur lesbar.
-2. Container neu bauen: `docker compose up -d --build`
-3. Im Dashboard anmelden → **Geräte** → Gerät anlegen → **Testen** → Speichern
+2. Der Container läuft als Benutzer 1000 und muss nach `data/` schreiben dürfen: `sudo mkdir -p data && sudo chown -R 1000 data`. Fehlt das, meldet das Dashboard „Nichts wird gespeichert“
+3. Container neu bauen: `docker compose build --pull && docker compose up -d` (`--pull` holt Sicherheitsupdates von Node und Alpine)
+4. Im Dashboard anmelden → **Geräte** → Gerät anlegen → **Testen** → Speichern
 
 Die Geräte stehen danach in `data/devices.json`, **mit Passwörtern im Klartext** (Dateirechte 0600). Sichere den Ordner entsprechend. In der Oberfläche werden gespeicherte Passwörter nie wieder angezeigt. Wer die Adresse eines Geräts ändert, muss sein Passwort neu eingeben.
 
@@ -71,9 +72,32 @@ Das Paket geht nur ins eigene LAN-Segment. Ob es ankam, meldet kein Gerät zurü
 - Das Zertifikat eines Geräts wird beim ersten Kontakt gemerkt. Ändert es sich, sendet das Dashboard kein Passwort mehr, bis du das neue Zertifikat unter **Geräte** bestätigst.
 - Nach einem abgelehnten Passwort wartet das Dashboard 15 Minuten, damit der Controller das Konto nicht sperrt.
 - Zeitpläne können nur einschalten und sauber herunterfahren, nie hart ausschalten.
+- Ist der Controller beim Zeitplan kurz nicht erreichbar, versucht es das Dashboard nach einer und nach zwei Minuten noch einmal, aber nur solange der Befehl nicht gesendet wurde. War das Dashboard zur geplanten Zeit aus, fällt der Lauf aus.
+- Bei der Umstellung auf Sommerzeit laufen Zeitpläne zwischen 02:00 und 02:59 einmal um 03:00.
 - Jede Aktion steht im Protokoll (`data/audit.jsonl`), auch die aus Telegram und Zeitplänen.
 
 `PROTECT_GUESTS` und `PROTECT_CONTAINERS` gelten weiterhin.
+
+## Zugriff und Netz
+
+- Nach fünf falschen Passwörtern ist die Adresse erst 30 Sekunden, dann bis zu 15 Minuten gesperrt. Hinter einem Reverse-Proxy braucht das Dashboard dafür `TRUSTED_PROXIES`, sonst sperrt ein Gerät alle anderen mit aus.
+- Mit `PUBLIC_READ=1` sieht jeder im LAN Status, Container, Gäste und die letzten Warnungen aus den Logs. `PUBLIC_READ=0` verlangt auch dafür eine Anmeldung.
+- Unter einem fremden Hostnamen zeigt das Dashboard ohne Anmeldung nichts (Schutz vor DNS-Rebinding). Eigene Domains kommen in `ALLOWED_HOSTS`.
+- Der Container hat keine Sonderrechte und ein schreibgeschütztes Dateisystem. Über den Docker-Socket kann er trotzdem alles, was Docker kann. Port 3000 deshalb nicht ins Internet freigeben, sondern per VPN oder SSO-Proxy mit HTTPS erreichbar machen.
+
+## Daten, Sicherung, Update
+
+| Datei in `data/` | Inhalt |
+|---|---|
+| `devices.json`, `pins.json` | Geräte mit Passwörtern, gemerkte Zertifikate |
+| `schedules.json`, `audit.jsonl` | Zeitpläne, Protokoll (die letzten 5000 Einträge) |
+| `power-<Gerät>.json`, `power.totals.json` | Stromverlauf (alle 10 Minuten geschrieben), Zählerstände (jede Minute) |
+| `nodes.json` | letzter Stand der Proxmox-Knoten, entbehrlich |
+
+- Sichern: `docker compose stop && sudo tar czf dashboard-data.tar.gz data && docker compose start`. Das Archiv enthält Passwörter.
+- Zurückspielen: Container stoppen, Ordner entpacken, `sudo chown -R 1000 data`, starten.
+- Update von der alten Version: `data/power.json` wird beim ersten Start nach `power-<BMC_NODE>.json` übernommen und bleibt liegen. Ohne `ADMIN_PASSWORD` in `dashboard.env` lässt sich danach nichts mehr schalten.
+- Eine beschädigte JSON-Datei benennt das Dashboard in `….kaputt-<Zeit>` um und fängt mit einer leeren an.
 
 ## Anmeldung über SSO
 

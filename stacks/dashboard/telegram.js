@@ -302,7 +302,7 @@ Alarme kommen automatisch: Service down/up, Node offline, Quorum, Container abge
         }
         else if (p.kind === 'g') {
           const r = await guestAction(p.target, p.op, chat);
-          await edit(chat, msgId, `✅ <b>${OPS_DE[p.op]}</b> für ${esc(r.guest.name)} (${p.target}) gestartet.\nStatus aktualisiert sich in ein paar Sekunden.`, [[{ text: '🔄 Status', callback_data: `g:${p.target}` }, { text: '⬅️ Alle Gäste', callback_data: 'vms' }]]);
+          await edit(chat, msgId, `✅ <b>${OPS_DE[p.op]}</b> für ${esc(r.guest.name)} (${p.target}) ${r.pending ? 'läuft noch, Proxmox arbeitet im Hintergrund weiter.\nEin Herunterfahren kann Minuten dauern' : 'gestartet.\nStatus aktualisiert sich in ein paar Sekunden'}.`, [[{ text: '🔄 Status', callback_data: `g:${p.target}` }, { text: '⬅️ Alle Gäste', callback_data: 'vms' }]]);
         } else {
           const c = await containerAction(p.target, p.op, chat);
           await edit(chat, msgId, `✅ Container <b>${esc(c.name)}</b>: ${OPS_DE[p.op]} erledigt.`, [[{ text: '🔄 Status', callback_data: `c:${ref(c)}` }, { text: '⬅️ Alle', callback_data: 'ctrs' }]]);

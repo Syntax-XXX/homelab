@@ -9,11 +9,27 @@ services:
       - "3000:3000"
     env_file: dashboard.env
     group_add:
-      - "${DOCKER_GID:-989}"   # GID der docker-Gruppe (getent group docker) – Lesezugriff auf den Socket
+      # GID der docker-Gruppe (getent group docker). Wer den Socket erreicht, kann auf dem Host alles:
+      # das ":ro" unten schützt nur die Datei, nicht vor Docker-Befehlen.
+      - "${DOCKER_GID:-989}"
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    # kein root, keine Sonderrechte, Dateisystem nur lesbar; geschrieben wird nur nach data/ und /tmp
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    init: true
+    mem_limit: 512m
+    pids_limit: 200
+    logging:
+      driver: json-file
+      options: { max-size: 10m, max-file: "3" }
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
+      # muss dem Benutzer 1000 gehören: sudo mkdir -p data && sudo chown -R 1000 data
       - ./data:/app/data
       # eigene Hardware-Treiber (siehe docs/11-management.md):
       # - ./drivers-custom:/app/drivers-custom:ro
