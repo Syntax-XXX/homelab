@@ -8,13 +8,18 @@
 # Das qBittorrent-Startpasswort steht im Log: docker logs qbittorrent | grep -i password
 set -euo pipefail
 cd "$(dirname "$0")/.."
-set -a; . ./.env; set +a
+[ -f .env ] || { echo ".env fehlt – zuerst ./setup.sh ausführen" >&2; exit 1; }
+set -a
+# shellcheck source=/dev/null
+. ./.env
+set +a
+if [ "$(id -u)" = 0 ]; then SUDO=(); else SUDO=(sudo); fi
 : "${QBIT_USER:?QBIT_USER setzen}" "${QBIT_PASS:?QBIT_PASS setzen}"
 H=${HOST_IP:-127.0.0.1}
 
-key() { sudo sed -n 's:.*<ApiKey>\(.*\)</ApiKey>.*:\1:p' "$APPDATA/$1/config.xml"; }
+key() { "${SUDO[@]}" sed -n 's:.*<ApiKey>\(.*\)</ApiKey>.*:\1:p' "$APPDATA/$1/config.xml" 2>/dev/null || true; }
 api() { # api <port> <apikey> <method> <path> [json] – Key und Body nicht in der Prozessliste
-  local cfg; cfg=$(printf 'header = "X-Api-Key: %s"' "$2")
+  local cfg; cfg=$(printf 'header = "X-Api-Key: %s"\nmax-time = 60' "$2")
   if [ -n "${5:-}" ]; then
     printf '%s' "$5" | curl -fsS -X "$3" "http://$H:$1/api/$4" -K <(echo "$cfg") -H 'Content-Type: application/json' --data-binary @-
   else
@@ -26,32 +31,43 @@ has() { python3 -c "import json,sys; d=json.load(sys.stdin); sys.exit(0 if any($
 SONARR=$(key sonarr); RADARR=$(key radarr); PROWLARR=$(key prowlarr)
 [ -n "$SONARR" ] && [ -n "$RADARR" ] && [ -n "$PROWLARR" ] || { echo "API-Keys nicht gefunden – laufen die Apps schon einmal?"; exit 1; }
 
-qbit() { # $1 = category field name, $2 = category
-  cat <<JSON
-{"enable":true,"protocol":"torrent","priority":1,"name":"qBittorrent","implementation":"QBittorrent","configContract":"QBittorrentSettings",
- "fields":[{"name":"host","value":"qbittorrent"},{"name":"port","value":8080},{"name":"useSsl","value":false},
-           {"name":"username","value":"$QBIT_USER"},{"name":"password","value":"$QBIT_PASS"},{"name":"$1","value":"$2"}]}
-JSON
+
+ensure() { # ensure <Text> <port> <key> <Pfad> <Bedingung> <JSON> – legt den Eintrag nur an, wenn er fehlt
+  local list
+  list=$(api "$2" "$3" GET "$4") || { echo "  $1: App antwortet nicht (Port $2)" >&2; exit 1; }
+  if ! has "$5" <<<"$list"; then
+    api "$2" "$3" POST "$4" "$6" >/dev/null || { echo "  $1: anlegen fehlgeschlagen – bei qBittorrent meist falscher Login, sonst: docker logs" >&2; exit 1; }
+  fi
+  echo "  $1 ok"
+}
+# JSON baut Python, damit Anführungszeichen o. ä. im Passwort nichts kaputt machen; Werte kommen aus der Umgebung
+qbit() { # <Kategorie-Feld> <Kategorie>
+  FIELD=$1 CAT=$2 QBIT_USER=$QBIT_USER QBIT_PASS=$QBIT_PASS python3 -c '
+import json, os
+e = os.environ
+f = {"host": "qbittorrent", "port": 8080, "useSsl": False, "username": e["QBIT_USER"], "password": e["QBIT_PASS"], e["FIELD"]: e["CAT"]}
+print(json.dumps({"enable": True, "protocol": "torrent", "priority": 1, "name": "qBittorrent", "implementation": "QBittorrent",
+                  "configContract": "QBittorrentSettings", "fields": [{"name": k, "value": v} for k, v in f.items()]}))'
+}
+app() { # <Name> <Port> <API-Key>
+  NAME=$1 PORT=$2 KEY=$3 python3 -c '
+import json, os
+n = os.environ["NAME"]
+f = {"prowlarrUrl": "http://prowlarr:9696", "baseUrl": f"http://{n.lower()}:" + os.environ["PORT"], "apiKey": os.environ["KEY"]}
+print(json.dumps({"name": n, "syncLevel": "fullSync", "implementation": n, "configContract": n + "Settings",
+                  "fields": [{"name": k, "value": v} for k, v in f.items()]}))'
 }
 
+QB='x["implementation"]=="QBittorrent"'
 echo "== Sonarr"
-api 8989 "$SONARR" GET v3/rootfolder | has 'x["path"]=="/data/library/tv"' || api 8989 "$SONARR" POST v3/rootfolder '{"path":"/data/library/tv"}' >/dev/null && echo "  Root-Ordner ok"
-api 8989 "$SONARR" GET v3/downloadclient | has 'x["implementation"]=="QBittorrent"' || api 8989 "$SONARR" POST v3/downloadclient "$(qbit tvCategory tv-sonarr)" >/dev/null && echo "  qBittorrent ok"
-
+ensure Root-Ordner 8989 "$SONARR" v3/rootfolder 'x["path"].rstrip("/")=="/data/library/tv"' '{"path":"/data/library/tv"}'
+ensure qBittorrent 8989 "$SONARR" v3/downloadclient "$QB" "$(qbit tvCategory tv-sonarr)"
 echo "== Radarr"
-api 7878 "$RADARR" GET v3/rootfolder | has 'x["path"]=="/data/library/movies"' || api 7878 "$RADARR" POST v3/rootfolder '{"path":"/data/library/movies"}' >/dev/null && echo "  Root-Ordner ok"
-api 7878 "$RADARR" GET v3/downloadclient | has 'x["implementation"]=="QBittorrent"' || api 7878 "$RADARR" POST v3/downloadclient "$(qbit movieCategory radarr)" >/dev/null && echo "  qBittorrent ok"
-
+ensure Root-Ordner 7878 "$RADARR" v3/rootfolder 'x["path"].rstrip("/")=="/data/library/movies"' '{"path":"/data/library/movies"}'
+ensure qBittorrent 7878 "$RADARR" v3/downloadclient "$QB" "$(qbit movieCategory radarr)"
 echo "== Prowlarr -> Apps"
-app() { # name impl port key
-  cat <<JSON
-{"name":"$1","syncLevel":"fullSync","implementation":"$2","configContract":"${2}Settings",
- "fields":[{"name":"prowlarrUrl","value":"http://prowlarr:9696"},{"name":"baseUrl","value":"http://$(echo "$1" | tr A-Z a-z):$3"},{"name":"apiKey","value":"$4"}]}
-JSON
-}
-api 9696 "$PROWLARR" GET v1/applications | has 'x["implementation"]=="Sonarr"' || api 9696 "$PROWLARR" POST v1/applications "$(app Sonarr Sonarr 8989 "$SONARR")" >/dev/null && echo "  Sonarr verknüpft"
-api 9696 "$PROWLARR" GET v1/applications | has 'x["implementation"]=="Radarr"' || api 9696 "$PROWLARR" POST v1/applications "$(app Radarr Radarr 7878 "$RADARR")" >/dev/null && echo "  Radarr verknüpft"
+ensure Sonarr 9696 "$PROWLARR" v1/applications 'x["implementation"]=="Sonarr"' "$(app Sonarr 8989 "$SONARR")"
+ensure Radarr 9696 "$PROWLARR" v1/applications 'x["implementation"]=="Radarr"' "$(app Radarr 7878 "$RADARR")"
 
-echo
 echo "Fertig. Jetzt noch in Prowlarr Indexer hinzufügen (Indexers -> Add) – sie landen automatisch in Sonarr/Radarr."
 echo "Seerr: http://$H:5055 -> mit Jellyfin anmelden -> Sonarr/Radarr mit den API-Keys oben verbinden."

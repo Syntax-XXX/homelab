@@ -78,4 +78,4 @@ systemctl enable --now kiosk.service kiosk-display-on.timer
 
 ## Uptime Kuma
 
-`http://uptime.local` – HTTP-Checks für jeden Dienst. `host/kuma/tv-statuspage.py` hält eine interne Statusseite „tv“ synchron, aus der das Dashboard die 24-h-Uptime liest (Cron stündlich, braucht `pip install uptime-kuma-api`).
+`http://uptime.local` – HTTP-Checks für jeden Dienst. `host/kuma/tv-statuspage.py` hält eine interne Statusseite „tv“ synchron, aus der das Dashboard die 24-h-Uptime liest (Cron stündlich, braucht `pip install uptime-kuma-api`, Kuma 1.x; bei eingeschalteter Anmeldung `KUMA_USER`/`KUMA_PASS` setzen).
