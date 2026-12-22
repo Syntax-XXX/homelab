@@ -49,6 +49,8 @@ Läuft bei mir als LXC auf dem großen Server (16 Kerne, 32 GB). Ist der Server 
 FORGEJO_URL=http://192.168.1.21:3300 RUNNER_TOKEN=… ./setup-runner.sh
 ```
 
+Später aktualisieren: `RUNNER_VERSION=… ./setup-runner.sh` (Registrierung und `config.yml` bleiben).
+
 Labels: `debian` (node:22-bookworm, hat gcc/make/python), `ubuntu-latest` (GitHub-kompatibles Image), `docker`.
 Jeder Job bekommt `/builds` (= NAS-Ordner) gemountet und den Docker-Socket (für `docker build`). Damit ist jeder Workflow praktisch root auf dem Runner: eigenen LXC/VM dafür nehmen und nur eigene Repos bauen lassen.
 
@@ -89,7 +91,6 @@ Einrichtung:
 | `FORGEJO_TOKEN` | Forgejo → Einstellungen → Anwendungen (Scopes: repository read/write, user read) |
 | `GROQ_API_KEY` | https://console.groq.com/keys (kostenlos) |
 | `GITHUB_USER` / `GITHUB_TOKEN` | GitHub → Settings → Developer settings → **Fine-grained token**, Repository access „All repositories“, Permissions: *Administration* + *Contents* = Read and write |
-
 | `UI_USER` / `UI_PASSWORD` | Anmeldung für die Oberfläche (setup.sh erzeugt ein Passwort). Ohne Passwort ist sie nur lesbar |
 
 Bei gitleaks-Treffern, ⛔ oder fehlendem Scan verlangt der Server eine ausdrückliche Bestätigung („trotzdem pushen“), im Web wie in Telegram. Treffer „nur in der Historie“ verschwinden erst, wenn die Historie bereinigt ist (z. B. `git filter-repo`) – und das betroffene Passwort gehört in jedem Fall gewechselt.

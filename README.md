@@ -124,7 +124,8 @@ Das Skript installiert bei Bedarf Docker, erzeugt alle `.env`-Dateien mit **zuf�
 
 ```
 .env.example          globale Einstellungen (IP, Pfade, Passwörter)
-setup.sh              interaktives Setup
+setup.sh              interaktives Setup (mehrfach ausführbar)
+tests/                Test für setup.sh; weitere Tests liegen neben dem Code
 stacks/<name>/        je ein Docker-Compose-Stack (+ *.env.example)
 host/agent/           Stats-/Docker-Agents fürs Dashboard (systemd)
 host/kiosk/           TV-Kiosk (X11 + Chromium) mit Zeitplan
@@ -155,7 +156,10 @@ docs/                 Anleitungen
 - Alle Passwörter/Tokens stehen ausschließlich in `.env`-Dateien (in `.gitignore`), nie in Compose-Dateien.
 - Dienste sind nur im LAN bzw. über Tailscale erreichbar – **keine Portfreigaben im Router**.
 - Jeder Push durchläuft gitleaks + KI-Review, bevor er auf GitHub landet.
-- Agents (Port 9101/9102) sind Token-geschützt; binde sie an die LAN-IP und erlaube sie per Firewall nur dem Dashboard-Host.
+- Agents (Port 9101/9102) sind Token-geschützt, sprechen aber unverschlüsseltes HTTP; binde sie an die LAN-IP und erlaube sie per Firewall nur dem Dashboard-Host.
+- Dashboard, Uptime Kuma und Dozzle haben den Docker-Socket. Das entspricht root auf dem Host, auch mit `:ro`. Dozzle zeigt die Logs aller Container **ohne Anmeldung**.
+- Sonarr, Radarr, Prowlarr, Bazarr, MediathekArr, AIOStreams, Comet und der Streamfilter sind für jeden im LAN erreichbar; Anmeldung in der jeweiligen App einschalten, wo es sie gibt. Gäste gehören ins Gast-WLAN.
+- Docker umgeht `ufw`. Auf einem Server mit öffentlicher IP wären alle Ports offen.
 - Guacamole: SSH-Keys in Verbindungen sind für Guacamole-Admins sichtbar – Admin-Rechte nur für dich.
 
 ## Lizenz

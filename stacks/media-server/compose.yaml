@@ -10,7 +10,7 @@ services:
       PGID: ${PGID:-1000}
       TZ: ${TZ:-Europe/Berlin}
       UMASK: "002"
-      JELLYFIN_PublishedServerUrl: http://${HOST_IP}:8096
+      JELLYFIN_PublishedServerUrl: http://${HOST_IP:?fehlt in .env}:8096
     volumes:
       - ${APPDATA:-/opt/appdata}/jellyfin:/config
       - type: bind

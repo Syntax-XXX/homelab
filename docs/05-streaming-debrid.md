@@ -49,7 +49,7 @@ docker compose up -d
 
 `stacks/streaming/streamfilter/server.js` – ein kleines Node-Programm ohne Abhängigkeiten. Er reicht GET-Anfragen an AIOStreams durch (konfiguriert wird direkt auf Port 3100), filtert aber bei `/stream/…` alle Einträge ohne ⚡ im Namen heraus. Ergebnis z. B. South Park S01E01: **118 → 31 Streams, alle sofort abspielbar**.
 
-Anderes Kriterium? `KEEP` als Regex setzen, z. B. `KEEP="⚡.*(1080p|2160p)"`.
+Anderes Kriterium? in `.env` einen Regex setzen, z. B. `STREAMFILTER_KEEP="⚡.*(1080p|2160p)"`.
 
 ## Fehlersuche
 

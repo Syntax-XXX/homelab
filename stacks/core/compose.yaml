@@ -1,7 +1,8 @@
 name: core
+# Achtung: ":ro" am Docker-Socket schützt nur die Datei. Wer in einen dieser Container einbricht, hat damit root auf dem Host.
 services:
   uptime-kuma:
-    image: louislam/uptime-kuma:latest
+    image: louislam/uptime-kuma:1   # 2.x migriert die Datenbank unumkehrbar – vorher Backup
     container_name: uptime-kuma
     restart: unless-stopped
     ports:
@@ -10,7 +11,7 @@ services:
       - uptime_kuma_data:/app/data
       - /var/run/docker.sock:/var/run/docker.sock:ro
   dozzle:
-    image: amir20/dozzle:latest
+    image: amir20/dozzle:v11.6.4
     container_name: dozzle
     restart: unless-stopped
     ports:
@@ -18,6 +19,7 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
       - dozzle_data:/data
+    healthcheck: { test: ["CMD", "/dozzle", "healthcheck"], interval: 60s, timeout: 10s, retries: 3 }
 volumes:
   uptime_kuma_data:
   dozzle_data:
