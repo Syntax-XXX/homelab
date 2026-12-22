@@ -6,10 +6,10 @@ Eigenes Node.js-Dashboard, **ohne Abhängigkeiten** (nur Node-Bordmittel):
 
 - **Startseite** `http://selfhost.local` – alle Dienste automatisch aus Docker erkannt (Labels > `overrides.json` > veröffentlichte Ports), mit Status aus Uptime Kuma, Container-Logs live (wie Dozzle), Start/Stop/Neustart von Containern und Proxmox-Gästen
 - **TV-Modus** `/tv` – Playlist aus 3 Seiten (alle 20 s): *Ressourcen* (CPU/RAM/Disk/Netz pro Knoten, jede NIC, Speicher, SMART, NAS), *Uptime & Fehler*, *VMs & Container*. Optionen: `?interval=30`, `?page=2`, Pfeiltasten, Leertaste = Pause
-- **Stromzähler** `/strom` – liest die Netzteil-Watt per IPMI alle 10 s, Graph, kWh pro Tag, Kosten
-- **Hardware-Karte** – Server per IPMI ein/aus/neu starten (doppelte Bestätigung)
-- **NAS-Karte** – Synology über die DSM-API (CPU, RAM, Temperatur, Platten, Update-Hinweis)
-- **Telegram-Bot** – Ausfälle melden, `/status`, `/server` (Ein/Aus per IPMI), Logs, Neustarts
+- **Stromzähler** `/strom` – Watt aus iLO, IPMI, Redfish und Schaltsteckdosen, Graph, kWh pro Tag, Kosten, pro Gerät und gesamt
+- **Server & Geräte** – iLO 3/4, IPMI, Redfish, Wake-on-LAN, Steckdosen, Switches, NAS: schalten, Sensoren, Protokolle, Zeitpläne → [Server und Geräte verwalten](11-management.md)
+- **Anmeldung** – ohne `ADMIN_PASSWORD` ist das Dashboard nur lesbar
+- **Telegram-Bot** – Ausfälle melden, `/status`, `/server` (alle Server ein/aus), Logs, Neustarts
 
 ### Dienste ins Dashboard bringen
 

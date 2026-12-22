@@ -91,7 +91,7 @@ header { display: flex; align-items: center; gap: 1.4rem; }
 .offbar .big { font-size: 1.6rem; font-weight: 800; color: var(--bad); letter-spacing: .12em; }
 .offbar .s { color: var(--muted); font-size: .95rem; }
 .hw { display: flex; flex-wrap: wrap; gap: .4rem; }
-.hw .pd b { color: var(--warn); }
+.hw .pd b { color: var(--warn); } .hw .pd b.c-bad { color: var(--bad); }
 .nasrow { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(auto-fit, minmax(20rem, 1fr)); gap: .9rem; }
 .nas { background: var(--panel); border-radius: 1rem; padding: .85rem 1.1rem; display: grid; grid-template-columns: auto 1fr auto; gap: .35rem 1rem; align-items: center; border-left: .3rem solid var(--nas); }
 .nas.bad { border-left-color: var(--bad); }
@@ -231,25 +231,39 @@ function nicName(k, v) {
 }
 
 // ---------- page 1: resources
+// management controller of a node (iLO, iRMC, iDRAC ...)
+const bmcOf = (s, node) => { const b = (s.servers || []).find(x => x.node === node && x.driver); return b ? { ...b, name: b.bmcName || b.driverName } : null; };
+// watts, power supplies, inlet temperature, then the hottest sensors and the fans – whatever this controller reports
+function hwRow(b) {
+  const num = x => `${+x.value.toFixed(1)} ${esc(x.unit || '')}`, have = k => (b.sensors || []).filter(x => x.kind === k && x.value != null);
+  const cls = x => x.status === 'crit' ? 'c-bad' : x.status === 'warn' ? 'c-warn' : '';
+  const temps = have('temp'), inlet = temps.find(x => /ambient|inlet|einlass/i.test(x.name));
+  const psus = (b.sensors || []).filter(x => (x.kind === 'psu' || /^PSU\d/i.test(x.name)) && x.status !== 'absent');
+  const near = x => x.critical || x.caution ? x.value / (x.critical || x.caution) : x.value / 100;
+  const rest = [...temps.filter(x => x !== inlet).sort((a, c) => near(c) - near(a)).slice(0, 4), ...have('fan').slice(0, 4)];
+  const cell = (n, v, c = '') => `<span class="pd">${esc(n)} <b class="${c}">${v}</b></span>`;
+  return `<div class="sect">Hardware · ${esc(b.name)}</div><div class="hw">${cell('⚡ Gesamt', b.watts != null ? Math.round(b.watts) + ' W' : '–')}`
+    + psus.slice(0, 2).map(x => cell(x.name.replace(/ Power$/, ''), x.value != null ? num(x) : x.status === 'ok' ? 'OK' : esc(x.status), cls(x))).join('')
+    + (inlet ? cell('Raum', num(inlet), cls(inlet)) : '') + rest.map(x => cell(x.name, num(x), cls(x))).join('') + '</div>';
+}
 function nodeCard(n, s) {
   const p = primary(s), pn = p?.slow?.nodes?.find(x => x.node === n.name);
   const online = n.online && n.live;
   const l = n.live, sl = n.slow, h = n.history || [];
   if (!l && !sl) {
-    const bb = s.bmc && s.bmc.node === n.name && s.bmc.online ? s.bmc : null;
+    const b0 = bmcOf(s, n.name), bb = b0?.online ? b0 : null;
     const off = bb?.power === 'off';
     let h0 = `<div class="node-head"><span class="dot bad"></span><span class="nm">${esc(n.name)}</span><span class="ip">${nodeIp(n)}</span><div class="meta"><span class="badge bad">${off ? 'AUS' : 'OFFLINE'}</span></div></div>
       <div class="offbar"><div class="big">${off ? 'AUSGESCHALTET' : bb?.power === 'on' ? 'STARTET' : 'OFFLINE'}</div><div class="s">${off ? `laut ${esc(bb.name)} · Werte erscheinen, sobald der Server läuft` : 'Noch keine Daten – Node nicht erreichbar'}</div></div>`;
-    if (bb) { const S = nm => bb.sensors.find(x => x.name === nm), v = x => x && x.value != null ? `${x.value} ${x.unit}` : '–';
-      h0 += `<div class="sect">Hardware · ${esc(bb.name)}</div><div class="hw"><span class="pd">⚡ Gesamt <b>${v(S('Total Power'))}</b></span><span class="pd">PSU 1 <b>${v(S('PSU1 Power'))}</b></span><span class="pd">PSU 2 <b>${v(S('PSU2 Power'))}</b></span><span class="pd">Raum <b>${v(S('Ambient'))}</b></span><span class="pd">Board <b>${v(S('Systemboard'))}</b></span></div>`; }
+    if (bb) h0 += hwRow(bb);
     return h0;
   }
   const ver = sl?.version?.version ? `PVE ${sl.version.version}` : '';
   let head = `<div class="node-head"><span class="dot ${online ? 'ok' : 'bad'}"></span><span class="nm">${esc(n.name)}</span><span class="ip">${nodeIp(n)}</span>`;
   head += online ? `<div class="meta"><span>Up <b>${durDe(l.uptime)}</b></span><span>Load <b>${l.load.map(x => x.toFixed(2)).join(' ')}</b></span>${ver ? `<span>${esc(ver)}</span>` : ''}</div></div>`
-    : `<div class="meta"><span class="badge bad">${s.bmc?.node === n.name && s.bmc.online && s.bmc.power === 'off' ? 'AUS' : 'OFFLINE'}</span></div></div>`;
+    : `<div class="meta"><span class="badge bad">${bmcOf(s, n.name)?.online && bmcOf(s, n.name).power === 'off' ? 'AUS' : 'OFFLINE'}</span></div></div>`;
   let html = head;
-  const b = s.bmc && s.bmc.node === n.name ? s.bmc : null;
+  const b = bmcOf(s, n.name);
   const powerOff = b?.online && b.power === 'off';
   if (!online && powerOff) html += `<div class="offbar"><div class="big">AUSGESCHALTET</div><div class="s">laut ${esc(b.name)} · zuletzt online ${n.lastSeen ? agoDe(n.lastSeen) : 'unbekannt'} · unten letzter bekannter Stand</div></div>`;
   else if (!online) html += `<div class="offbar"><div class="big">${pn?.status === 'online' ? 'KEIN AGENT' : b?.online && b.power === 'on' ? 'STARTET' : 'OFFLINE'}</div><div class="s">${pn?.status === 'online' ? 'Proxmox läuft, Stats-Agent wird automatisch installiert' : `Nicht erreichbar · zuletzt gesehen ${n.lastSeen ? agoDe(n.lastSeen) : 'unbekannt'}`} · unten letzter bekannter Stand</div></div>`;
@@ -271,9 +285,7 @@ function nodeCard(n, s) {
   }
   // server hardware from the management controller (iRMC/IPMI)
   if (b?.online) {
-    const S = nm => b.sensors.find(x => x.name === nm), v = x => x && x.value != null ? `${x.value} ${x.unit}` : '–';
-    const extra = b.sensors.filter(x => (x.unit === '°C' || x.unit === 'RPM') && x.value != null && !['Ambient', 'Systemboard'].includes(x.name));
-    html += `<div class="sect">Hardware · ${esc(b.name)}</div><div class="hw"><span class="pd">⚡ Gesamt <b>${v(S('Total Power'))}</b></span><span class="pd">PSU 1 <b>${v(S('PSU1 Power'))}</b></span><span class="pd">PSU 2 <b>${v(S('PSU2 Power'))}</b></span><span class="pd">Raum <b>${v(S('Ambient'))}</b></span><span class="pd">Board <b>${v(S('Systemboard'))}</b></span>${extra.slice(0, 6).map(x => `<span class="pd">${esc(x.name)} <b>${x.value}${x.unit === '°C' ? '°C' : ' rpm'}</b></span>`).join('')}</div>`;
+    html += hwRow(b);
   }
   // node-local storage (shared NAS volumes are shown once below)
   const stor = (sl?.storage || []).filter(x => !x.shared && x.enabled !== 0 && x.active).sort((a, b) => (a.type === 'dir' ? -1 : 0) - (b.type === 'dir' ? -1 : 0) || b.total - a.total);
@@ -299,9 +311,9 @@ function renderRes(s) {
   const N = s.nas;
   const nasCard = N ? (() => {
     if (!N.online && !N.model) return `<div class="nas bad"><div class="ic">🗄</div><div class="n">${esc(N.name || 'NAS')}<span>keine Verbindung</span></div><div class="p c-bad">offline</div><div class="u">${esc(N.error || '')}</div></div>`;
-    const memPct = N.mem?.total ? 100 - (N.mem.avail + N.mem.cached) / N.mem.total * 100 : 0;
-    const dk = (N.disks || []).map(d => `<span class="${d.status === 'normal' && d.smart === 'normal' ? '' : d.status === 'not_use' ? 'c-off' : 'c-bad'}">${esc(d.id)} ${d.temp != null ? d.temp + '°' : '–'}</span>`).join(' · ');
-    return `<div class="nas ${N.online ? '' : 'bad'}"><div class="ic">💾</div><div class="n">${esc(N.model || N.name)}<span>${esc(N.dsm || '')}${N.update ? ' · <b class="c-warn">Update</b>' : ''}</span></div><div class="p">${N.online ? Math.round(N.cpuPct || 0) + '%' : '<span class="c-bad">offline</span>'}</div>${bar(N.cpuPct || 0, cssVar('--nas'))}<div class="u">CPU · RAM ${Math.round(memPct)}% von ${bytes(N.mem?.total)} · ${N.temp ? N.temp + ' °C' : ''} · Platten: ${dk}</div></div>`;
+    const memPct = N.mem?.total ? N.mem.used / N.mem.total * 100 : 0;
+    const dk = (N.disks || []).map(d => `<span class="${d.status === 'off' ? 'c-off' : d.status === 'crit' || d.smart === 'crit' ? 'c-bad' : d.status === 'warn' || d.smart === 'warn' ? 'c-warn' : ''}">${esc(d.id)} ${d.temp != null ? d.temp + '°' : '–'}</span>`).join(' · ');
+    return `<div class="nas ${N.online ? '' : 'bad'}"><div class="ic">💾</div><div class="n">${esc(N.model || N.name)}<span>${esc(N.os || '')}${N.update ? ' · <b class="c-warn">Update</b>' : ''}</span></div><div class="p">${N.online ? Math.round(N.cpuPct || 0) + '%' : '<span class="c-bad">offline</span>'}</div>${bar(N.cpuPct || 0, cssVar('--nas'))}<div class="u">CPU · RAM ${Math.round(memPct)}% von ${bytes(N.mem?.total)} · ${N.temp ? N.temp + ' °C' : ''} · Platten: ${dk}</div></div>`;
   })() : '';
   patch($('nas'), nasCard + nas.map(x => { const pp = pct(x.used, x.total); return `<div class="nas ${x.active ? '' : 'bad'}"><div class="ic">🗄</div><div class="n">${esc(x.storage)}<span>${STYPE[x.type] || esc(x.type)} · NAS</span></div><div class="p">${x.active ? pp.toFixed(1) + '%' : '<span class="c-bad">offline</span>'}</div>${bar(pp, cssVar('--nas'))}<div class="u">${bytes(x.used)} belegt · <b>${bytes(x.avail)}</b> frei · ${bytes(x.total)} gesamt</div></div>`; }).join(''));
 }
@@ -363,15 +375,15 @@ function renderRun(s) {
     const tiles = gs.map(g => {
       const nm = g.name || guestNames[g.id]?.name || `${g.type === 'qemu' ? 'VM' : 'CT'} ${g.vmid}`;
       let cls, st, sub;
-      const srvOff = s.bmc?.online && s.bmc.node === node && s.bmc.power === 'off';
-      if ((!on || g.status === 'unknown') && srvOff) { cls = 'stopped'; st = 'Server aus'; sub = `${node} ist ausgeschaltet (${esc(s.bmc.name)})`; }
+      const bn = bmcOf(s, node), srvOff = bn?.online && bn.power === 'off';
+      if ((!on || g.status === 'unknown') && srvOff) { cls = 'stopped'; st = 'Server aus'; sub = `${node} ist ausgeschaltet (${esc(bn.name)})`; }
       else if (!on || g.status === 'unknown') { cls = 'off'; st = 'Keine Verbindung'; sub = `Node ${node} nicht erreichbar`; }
       else if (g.status === 'running') { running++; cls = 'ok'; st = 'Läuft'; sub = `Up ${durDe(g.uptime || 0)} · CPU ${((g.cpu || 0) * 100).toFixed(0)}% · RAM ${bytes(g.mem)} / ${bytes(g.maxmem)}`; }
       else if (g.status === 'paused' || g.status === 'suspended') { cls = 'warn'; st = 'Pausiert'; sub = 'angehalten'; }
       else { cls = 'stopped'; st = 'Aus'; sub = `abgeschaltet · ${bytes(g.maxmem || guestNames[g.id]?.maxmem)} RAM zugewiesen`; }
       return `<div class="tile ${cls}"><span class="n"><span class="kind">${g.type === 'qemu' ? 'VM' : 'LXC'}</span><span class="id">${g.vmid}</span>${esc(nm)}</span><span class="st">${st}</span><span class="sub">${sub}</span></div>`;
     }).join('');
-    const nodeOff = !on && s.bmc?.online && s.bmc.node === node && s.bmc.power === 'off';
+    const nodeOff = !on && bmcOf(s, node)?.online && bmcOf(s, node).power === 'off';
     return `<div class="grp"><span class="dot ${on ? 'ok' : 'bad'}"></span>${esc(node)}${on ? '' : nodeOff ? ' · <span class="c-off">ausgeschaltet</span>' : ' · <span class="c-bad">offline</span>'}<span class="cnt">${gs.filter(g => on && g.status === 'running').length}/${gs.length} laufen</span></div><div class="tiles g1">${tiles}</div>`;
   }).join('');
   patch($('guests'), html || '<div class="empty">Keine Proxmox-Daten</div>');

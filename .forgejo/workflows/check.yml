@@ -28,6 +28,11 @@ jobs:
       - name: Shell-Skripte prüfen
         run: for f in setup.sh presets/*.sh host/*/*.sh; do bash -n "$f" && echo "ok   $f"; done
 
+      - name: Dashboard testen
+        run: |
+          command -v node >/dev/null || { echo "kein node – übersprungen"; exit 0; }
+          cd stacks/dashboard && node --test
+
       - name: Keine echten Secrets in .env.example
         run: |
           if grep -rEn '(gsk_|ghp_|github_pat_|xox[bp]-|[0-9]{8,}:[A-Za-z0-9_-]{30,})' --include='*.example' --include='*.yaml' --include='*.md' . ; then

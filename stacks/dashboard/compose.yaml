@@ -15,3 +15,5 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
       - ./data:/app/data
+      # eigene Hardware-Treiber (siehe docs/11-management.md):
+      # - ./drivers-custom:/app/drivers-custom:ro

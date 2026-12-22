@@ -4,7 +4,7 @@ const https = require('node:https');
 const crypto = require('node:crypto');
 
 module.exports = function startBot(ctx) {
-  const { state, guests, primaryNode, buildServices, guestAction, containerAction, tailLogs, bmcAction, token, chatIds, protect } = ctx;
+  const { state, guests, primaryNode, buildServices, guestAction, containerAction, tailLogs, servers, devicePower, token, chatIds, protect } = ctx;
   const TZ = 'Europe/Berlin';
 
   // ---------- Telegram API
@@ -141,31 +141,38 @@ module.exports = function startBot(ctx) {
   }
   // ---------- server hardware (iRMC / IPMI)
   const BMC_DE = { on: 'Einschalten', soft: 'Herunterfahren (sanft)', off: 'Hart ausschalten', reset: 'Reset (Neustart hart)', cycle: 'Strom aus/an' };
-  function serverView() {
-    const b = state.bmc;
-    if (!b) return ['Kein iRMC konfiguriert.', null];
-    const S = n => b.sensors.find(x => x.name === n);
-    const val = x => x && x.value != null ? `${x.value} ${x.unit}` : '–';
-    const node = state.nodes[b.node];
-    let t = `🖥 <b>Server ${esc(b.node)}</b> (${esc(b.name)} ${esc(b.host)})\n\n`;
-    if (!b.online) t += `⚪ iRMC nicht erreichbar: ${esc(b.error || '')}\n`;
+  const srv = id => servers().find(x => x.id === id);
+  const pwText = b => b.power === 'on' ? '🟢 <b>Eingeschaltet</b>' : b.power === 'off' ? '⚫ <b>Ausgeschaltet</b>' : '❔ Status unbekannt';
+  function serverList() {
+    const l = servers();
+    if (!l.length) return ['Noch kein Server eingerichtet (Dashboard → Geräte).', null];
+    if (l.length === 1) return serverView(l[0].id);
+    return ['🖥 <b>Server</b>\n\n' + l.map(b => `${b.online ? pwText(b) : '⚪ nicht erreichbar'} · <b>${esc(b.name)}</b>${b.watts != null ? ` · ${Math.round(b.watts)} W` : ''}`).join('\n'),
+      [...l.map(b => [{ text: b.name, callback_data: `bm:${b.id}` }]), [{ text: '🔄 Aktualisieren', callback_data: 'bm' }]]];
+  }
+  function serverView(id) {
+    const b = srv(id);
+    if (!b) return ['Dieses Gerät gibt es nicht mehr.', null];
+    const node = state.nodes[b.node], bmc = b.bmcName || b.driverName;
+    let t = `🖥 <b>Server ${esc(b.name)}</b> (${esc([b.model, bmc].filter(Boolean).join(' · '))})\n\n`;
+    if (!b.online) t += `⚪ ${esc(bmc)} nicht erreichbar: ${esc(b.error || '')}\n`;
     else {
-      t += b.power === 'on' ? '🟢 <b>Eingeschaltet</b>' : b.power === 'off' ? '⚫ <b>Ausgeschaltet</b>' : '❔ Status unbekannt';
-      t += node?.online && node.live ? ` · Proxmox läuft seit ${dur(node.live.uptime)}\n` : b.power === 'on' ? ' · Proxmox (noch) nicht erreichbar\n' : '\n';
-      t += `\n⚡ Gesamt: <b>${val(S('Total Power'))}</b>\n   PSU1: ${val(S('PSU1 Power'))} · PSU2: ${val(S('PSU2 Power'))}\n`;
-      const temps = b.sensors.filter(x => x.unit === '°C' && x.value != null);
-      if (temps.length) t += `\n🌡 ${temps.map(x => `${esc(x.name)} ${x.value}°C`).join(' · ')}\n`;
-      const fans = b.sensors.filter(x => x.unit === 'RPM' && x.value != null);
-      if (fans.length) t += `🌀 ${fans.map(x => `${esc(x.name.replace(/^FAN/, 'Lüfter '))} ${x.value}`).join(' · ')} RPM\n`;
-      const bad = b.sensors.filter(x => x.status && !['ok', 'ns'].includes(x.status));
-      if (bad.length) t += `\n⚠️ Auffällig: ${bad.map(x => `${esc(x.name)} (${esc(x.status)})`).join(', ')}\n`;
+      t += pwText(b);
+      t += node?.online && node.live ? ` · Proxmox läuft seit ${dur(node.live.uptime)}\n` : b.power === 'on' && b.node ? ' · Proxmox (noch) nicht erreichbar\n' : '\n';
+      if (b.watts != null) t += `\n⚡ Verbrauch: <b>${Math.round(b.watts)} W</b>\n`;
+      const has = k => b.sensors.filter(x => x.kind === k && x.value != null);
+      const temps = has('temp'), fans = has('fan');
+      if (temps.length) t += `\n🌡 ${temps.slice(0, 12).map(x => `${esc(x.name)} ${x.value} ${esc(x.unit)}`).join(' · ')}${temps.length > 12 ? ` · +${temps.length - 12} weitere` : ''}\n`;
+      if (fans.length) t += `🌀 ${fans.slice(0, 12).map(x => `${esc(x.name)} ${x.value} ${esc(x.unit)}`).join(' · ')}\n`;
+      const bad = b.sensors.filter(x => ['warn', 'crit'].includes(x.status));
+      if (bad.length) t += `\n⚠️ Auffällig: ${bad.map(x => esc(x.name)).join(', ')}\n`;
       t += `\n<i>Stand: ${b.updated ? new Date(b.updated).toLocaleTimeString('de-DE', { timeZone: TZ }) : '–'}</i>`;
     }
-    const kb = [];
-    if (b.online && b.power === 'off') kb.push([{ text: '⚡ Einschalten', callback_data: 'ba:on' }]);
-    if (b.online && b.power === 'on') kb.push([{ text: '⏻ Herunterfahren', callback_data: 'ba:soft' }, { text: '🔄 Reset', callback_data: 'ba:reset' }], [{ text: '⛔ Hart ausschalten', callback_data: 'ba:off' }]);
-    kb.push([{ text: '🔄 Aktualisieren', callback_data: 'bm' }]);
-    return [t, kb];
+    const kb = [], btn = (op, text) => (b.powerOps || []).includes(op) ? [{ text, callback_data: `ba:${op}:${b.id}` }] : [];
+    if (b.online && b.power !== 'on') kb.push(btn('on', '⚡ Einschalten'));
+    if (b.online && b.power === 'on') kb.push([...btn('soft', '⏻ Herunterfahren'), ...btn('reset', '🔄 Reset')], btn('off', '⛔ Hart ausschalten'));
+    kb.push([{ text: '🔄 Aktualisieren', callback_data: `bm:${b.id}` }, ...(servers().length > 1 ? [{ text: '⬅️ Alle', callback_data: 'bm' }] : [])]);
+    return [t, kb.filter(r => r.length)];
   }
 
   const HELP = `<b>🤖 Selfhost-Bot</b>
@@ -203,7 +210,7 @@ Alarme kommen automatisch: Service down/up, Node offline, Quorum, Container abge
       case '/start': case '/help': return send(chat, HELP);
       case '/status': return send(chat, statusText(), [[{ text: '💻 VMs', callback_data: 'vms' }, { text: '📦 Container', callback_data: 'ctrs' }, { text: '⚠️ Issues', callback_data: 'iss' }]]);
       case '/nodes': return send(chat, nodesText() || 'Keine Nodes erreichbar.');
-      case '/server': case '/irmc': case '/power': { const [t, kb] = serverView(); return send(chat, t, kb); }
+      case '/server': case '/irmc': case '/power': { const [t, kb] = serverList(); return send(chat, t, kb); }
       case '/vms': case '/guests': { const [t, kb] = guestsView(); return send(chat, t, kb); }
       case '/vm': { const g = args[0] && findGuest(args.join(' ')); if (!g) return send(chat, 'Gast nicht gefunden. /vms zeigt alle.'); const [t, kb] = guestView(g); return send(chat, t, kb); }
       case '/containers': case '/ctrs': { const [t, kb] = containersView(); return send(chat, t, kb); }
@@ -227,8 +234,8 @@ Alarme kommen automatisch: Service down/up, Node offline, Quorum, Container abge
     if (!chatIds.includes(chat)) return api('answerCallbackQuery', { callback_query_id: q.id, text: 'Nicht erlaubt' });
     const d = q.data || ''; let toast = '';
     try {
-      if (d === 'bm') { const [t, kb] = serverView(); await edit(chat, msgId, t, kb); toast = 'Aktualisiert'; }
-      else if (d.startsWith('ba:')) { const op = d.slice(3); if (!BMC_DE[op]) toast = 'Unbekannt'; else await ask(chat, msgId, 'b', op, 'bmc', `Server ${state.bmc?.node || ''}: ${BMC_DE[op]}`); }
+      if (d === 'bm' || d.startsWith('bm:')) { const [t, kb] = d === 'bm' ? serverList() : serverView(d.slice(3)); await edit(chat, msgId, t, kb); toast = 'Aktualisiert'; }
+      else if (d.startsWith('ba:')) { const [, op, id] = d.split(':'), b = srv(id); if (!BMC_DE[op] || !b) toast = 'Unbekannt – bitte /server neu aufrufen'; else await ask(chat, msgId, 'b', op, id, `Server ${b.name}: ${BMC_DE[op]}`); }
       else if (d === 'vms') { const [t, kb] = guestsView(); await edit(chat, msgId, t, kb); }
       else if (d === 'ctrs') { const [t, kb] = containersView(); await edit(chat, msgId, t, kb); }
       else if (d === 'iss') await edit(chat, msgId, issuesText(), [[{ text: '⬅️ Status', callback_data: 'st' }]]);
@@ -253,7 +260,7 @@ Alarme kommen automatisch: Service down/up, Node offline, Quorum, Container abge
       }
       else if (d.startsWith('no:')) {
         const [, kind, ...rest] = d.split(':'); const target = rest.join(':');
-        if (kind === 'b') { const [t, kb] = serverView(); await edit(chat, msgId, t, kb); }
+        if (kind === 'b') { const [t, kb] = serverView(target); await edit(chat, msgId, t, kb); }
         else if (kind === 'g') { const g = findGuest(target); if (g) { const [t, kb] = guestView(g); await edit(chat, msgId, t, kb); } }
         else { const c = findContainer(target); if (c) { const [t, kb] = containerView(c); await edit(chat, msgId, t, kb); } }
         toast = 'Abgebrochen';
@@ -262,18 +269,15 @@ Alarme kommen automatisch: Service down/up, Node offline, Quorum, Container abge
         const p = pending.get(d.slice(3)); pending.delete(d.slice(3));
         if (!p || p.exp < Date.now()) toast = 'Abgelaufen – bitte nochmal';
         else if (p.kind === 'b') {
-          await bmcAction(p.op);
-          await edit(chat, msgId, `✅ Server ${esc(state.bmc?.node || '')}: <b>${BMC_DE[p.op]}</b> gesendet.\nStatus aktualisiert sich in ein paar Sekunden.`, [[{ text: '🔄 Status', callback_data: 'bm' }]]);
-          console.log(`telegram: bmc power ${p.op} by chat ${chat}`);
+          await devicePower(p.target, p.op, chat);
+          await edit(chat, msgId, `✅ Server ${esc(srv(p.target)?.name || p.target)}: <b>${BMC_DE[p.op]}</b> gesendet.\nStatus aktualisiert sich in ein paar Sekunden.`, [[{ text: '🔄 Status', callback_data: `bm:${p.target}` }]]);
         }
         else if (p.kind === 'g') {
-          const r = await guestAction(p.target, p.op);
+          const r = await guestAction(p.target, p.op, chat);
           await edit(chat, msgId, `✅ <b>${OPS_DE[p.op]}</b> für ${esc(r.guest.name)} (${p.target}) gestartet.\nStatus aktualisiert sich in ein paar Sekunden.`, [[{ text: '🔄 Status', callback_data: `g:${p.target}` }, { text: '⬅️ Alle Gäste', callback_data: 'vms' }]]);
-          console.log(`telegram: guest ${p.op} ${p.target} by chat ${chat}`);
         } else {
-          const c = await containerAction(p.target, p.op);
+          const c = await containerAction(p.target, p.op, chat);
           await edit(chat, msgId, `✅ Container <b>${esc(c.name)}</b>: ${OPS_DE[p.op]} erledigt.`, [[{ text: '🔄 Status', callback_data: `c:${c.key}`.slice(0, 64) }, { text: '⬅️ Alle', callback_data: 'ctrs' }]]);
-          console.log(`telegram: container ${p.op} ${p.target} by chat ${chat}`);
         }
       }
     } catch (e) { toast = 'Fehler: ' + e.message.slice(0, 150); await send(chat, '❌ ' + esc(e.message)); }
@@ -294,7 +298,7 @@ Alarme kommen automatisch: Service down/up, Node offline, Quorum, Container abge
   }
 
   // ---------- alert engine (diffs the dashboard state every 15 s)
-  const prev = { nodes: {}, kuma: {}, ctr: {}, guests: {}, quorate: null, smart: {}, hot: {}, errs: {} };
+  const prev = { nodes: {}, kuma: {}, ctr: {}, guests: {}, quorate: null, smart: {}, hot: {}, errs: {}, bmc: {} };
   let primed = false;
   const hotSince = {};
   function sustained(key, cond, minutes, onFire, onClear) {
@@ -345,11 +349,15 @@ Alarme kommen automatisch: Service down/up, Node offline, Quorum, Container abge
         out.push(m.status === 0 ? `🔴 <b>${esc(name)}</b> ist DOWN (Uptime Kuma)` : `🟢 <b>${esc(name)}</b> ist wieder UP`);
       prev.kuma[name] = m.status;
     }
-    // server power (iRMC)
-    if (state.bmc?.online && state.bmc.power) {
-      const pw = state.bmc.power;
-      if (primed && prev.bmc && prev.bmc !== pw) out.push(pw === 'on' ? `⚡ Server <b>${esc(state.bmc.node)}</b> wurde <b>eingeschaltet</b>` : `⏻ Server <b>${esc(state.bmc.node)}</b> ist jetzt <b>aus</b>`);
-      prev.bmc = pw;
+    // server hardware (power state, new faults)
+    for (const b of servers()) {
+      if (!b.online) continue;
+      const was = prev.bmc[b.id], bad = b.sensors.filter(x => x.status === 'crit').map(x => x.name).sort().join(', ');
+      if (['on', 'off'].includes(b.power)) {
+        if (primed && was?.power && was.power !== b.power) out.push(b.power === 'on' ? `⚡ Server <b>${esc(b.name)}</b> wurde <b>eingeschaltet</b>` : `⏻ Server <b>${esc(b.name)}</b> ist jetzt <b>aus</b>`);
+      }
+      if (primed && was && bad && was.bad !== bad) out.push(`🛠 Hardware-Fehler an <b>${esc(b.name)}</b>: ${esc(bad)}`);
+      prev.bmc[b.id] = { power: ['on', 'off'].includes(b.power) ? b.power : was?.power, bad };
     }
     // containers
     const hostsOk = Object.values(state.hosts).every(h => h.online);

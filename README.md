@@ -12,6 +12,7 @@ Mein komplettes Homelab als Code: Medienserver mit Streaming, eigene Cloud, Moni
 | ⚡ **Streaming (Debrid)** | AIOStreams, Comet, StremThru, Streamfilter, Jellyfin-Plugin Gelato | [Streaming](docs/05-streaming-debrid.md) |
 | ☁️ **Cloud** | Nextcloud, Paperless-ngx, Obsidian LiveSync (CouchDB), Guacamole | [Cloud](docs/06-cloud.md) |
 | 📊 **Monitoring** | Eigenes Dashboard + TV-Modus, Uptime Kuma, Dozzle, Telegram-Bot, Stromzähler | [Monitoring](docs/08-monitoring-dashboard.md) |
+| 🖥️ **Hardware** | Server per iLO 3/4, IPMI, Redfish und Wake-on-LAN, dazu Steckdosen, Switches und NAS: schalten, Sensoren, Zeitpläne | [Server und Geräte](docs/11-management.md) |
 | 🛠️ **Development** | Forgejo (Git + Actions), Build-Runner, Code-Server, Release-Center (KI-Review → GitHub) | [Dev-Pipeline](docs/09-dev-pipeline.md) |
 | 🔐 **Zugriff** | Caddy (Reverse-Proxy), mDNS `*.local`, Tailscale (VPN, Subnet-Router, Exit-Node) | [Fernzugriff](docs/07-remote-vpn.md) |
 
@@ -144,7 +145,8 @@ docs/                 Anleitungen
 7. [Fernzugriff & VPN](docs/07-remote-vpn.md)
 8. [Monitoring, Dashboard & TV-Modus](docs/08-monitoring-dashboard.md)
 9. [Dev-Pipeline: Forgejo → Runner → KI-Review → GitHub](docs/09-dev-pipeline.md)
-10. [Hardware-Tipps (Fujitsu iRMC, Synology, Strom)](docs/10-hardware.md)
+10. [Hardware-Tipps (Fujitsu iRMC, HP iLO, Synology, Strom)](docs/10-hardware.md)
+11. [Server und Geräte verwalten (iLO, IPMI, Redfish, Steckdosen, Switches)](docs/11-management.md)
 
 ## Sicherheit
 

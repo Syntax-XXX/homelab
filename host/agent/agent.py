@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Read-only stats agent for the selfhost dashboard. Serves JSON on LAN, Bearer-token protected."""
-import json, os, socket, subprocess, threading, time, hmac
+import json, os, re, socket, subprocess, threading, time, hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = int(os.environ.get("PORT", "9101"))
@@ -189,10 +189,11 @@ class H(BaseHTTPRequestHandler):
         ok = hmac.compare_digest(self.headers.get("Authorization", ""), "Bearer " + TOKEN) and ACTION_TOKEN \
             and hmac.compare_digest(self.headers.get("X-Action-Token", ""), ACTION_TOKEN)
         if not ok: self.send_response(401); self.end_headers(); return
-        if self.path != "/guest": self.send_response(404); self.end_headers(); return
+        action = {"/guest": guest_action, "/wol": wake}.get(self.path)
+        if not action: self.send_response(404); self.end_headers(); return
         try:
             body = json.loads(self.rfile.read(min(int(self.headers.get("Content-Length", 0)), 4096)) or "{}")
-            self._json(200, guest_action(body))
+            self._json(200, action(body))
         except Exception as e:
             self._json(400, {"ok": False, "error": str(e)})
     def do_GET(self):
@@ -217,6 +218,16 @@ def guest_action(body):
                        capture_output=True, text=True, timeout=60)
     if o.returncode: raise RuntimeError(o.stderr.strip()[:300])
     return {"ok": True, "task": json.loads(o.stdout or "null")}
+
+def wake(body):
+    """Wake-on-LAN magic packet from this host's LAN interface (containers cannot broadcast into the LAN)."""
+    mac = re.sub(r"[:-]", "", str(body.get("mac", "")))
+    if not re.fullmatch(r"[0-9a-fA-F]{12}", mac): raise ValueError("invalid MAC address")
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        s.bind((BIND, 0))  # the bound address decides which interface sends the broadcast
+        for port in (9, 7): s.sendto(b"\xff" * 6 + bytes.fromhex(mac) * 16, ("255.255.255.255", port))
+    return {"ok": True}
 
 if __name__ == "__main__":
     threading.Thread(target=sampler, daemon=True).start()
