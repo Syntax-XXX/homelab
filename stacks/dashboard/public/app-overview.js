@@ -3,10 +3,17 @@
 const pages = {};
 const head = (title, sub = '', right = '') => `<div class="ph"><h1 tabindex="-1" id="h1">${esc(title)}</h1>${sub ? `<p class="sub">${sub}</p>` : ''}${right ? `<div class="ph-r">${right}</div>` : ''}</div>`;
 const sec = (title, body, right = '', cls = '', k = title) => `<section class="sec ${cls}" data-k="sec-${esc(k)}"><div class="sec-h"><h2>${esc(title)}</h2>${right ? `<span class="sec-r">${right}</span>` : ''}</div>${body}</section>`;
+// Frisch installiert: sagen, was als Nächstes zu tun ist, statt leere Kästen zu zeigen
+function firstSteps() {
+  if (devices().length) return '';
+  const off = me?.mode === 'off', inn = !!me?.authed, step = (done, t, body) => `<li class="${done ? 'done' : ''}"><b>${t}${done ? ' <span class="s">erledigt</span>' : ''}</b>${done ? '' : body}</li>`;
+  return `<section class="sec first" data-k="first"><h2>Erste Schritte</h2><p>Das Dashboard läuft, kennt aber noch keine Geräte.</p><ol>${off ? step(false, 'Passwort setzen', '<p>In der Datei <code>dashboard.env</code> einen Wert bei <code>ADMIN_PASSWORD</code> eintragen und im selben Ordner <code>docker compose up -d</code> ausführen. Vorher ist alles nur lesbar.</p>') : ''}${me?.mode === 'proxy' ? '' : step(inn, 'Anmelden', off ? '<p>Danach erscheint oben rechts der Knopf „Anmelden“.</p>' : `<p>Mit dem Passwort aus <code>ADMIN_PASSWORD</code> in <code>dashboard.env</code>.</p>${btn('Anmelden', 'login', {}, 'primary')}`)}${step(false, 'Erstes Gerät hinzufügen', `<p>Einen Server mit iLO, iDRAC, iRMC oder IPMI, einen PC, ein NAS, eine Steckdose oder einen Switch. Du brauchst die Adresse im Netzwerk und meist Benutzer und Passwort des Geräts. Die Verbindung lässt sich vor dem Speichern testen.</p>${off ? '' : btn('Gerät hinzufügen', 'firstdev', {}, inn ? 'primary' : '')}`)}</ol><p class="s">Proxmox-Knoten (<code>AGENTS</code>) und Docker-Hosts (<code>DOCKER_HOSTS</code>) stehen in <code>dashboard.env</code>.</p></section>`;
+}
 const SEV = { 1: ['warn', 'Warnung'], 2: ['crit', 'Störung'] };
 
 function findingsHtml() {
   const f = findings();
+  if (!f.length && !devices().length && !containers().length) return '';   // nichts eingerichtet ist nicht „alles in Ordnung“
   if (!f.length) return `<div class="allok">${led('ok')}<p><b>Keine Störungen.</b> Server, Speicher, Container und Dienste melden nichts Auffälliges.</p></div>`;
   const n2 = f.filter(x => x.sev === 2).length, n1 = f.length - n2, show = x => {
     const [cls, word] = SEV[x.sev], inner = `<span class="sev ${cls}">${word}</span><span class="f-what">${esc(x.what)}</span><span class="f-text">${esc(x.text)}</span>`;
@@ -27,12 +34,12 @@ function rackUnit(d, full) {
     <span class="ear" aria-hidden="true"></span>
     <div class="u-id">${led(st.cls)}<div><a class="u-name" href="${devHref(d)}">${esc(devName(d))}</a><span class="u-model">${esc([...devIds(d), d.model !== devName(d) && d.model, n && !d.driver && 'ohne Verwaltungsgerät'].filter(Boolean).join(', '))}</span></div></div>
     <div class="u-state ${st.cls}">${esc(st.label)}${d.uid === 'on' ? '<span class="uid">Ortungslicht an</span>' : ''}</div>
-    <div class="u-m">${n ? meter('CPU', l && num(l.cpu) != null ? l.cpu * 100 : null) + meter('RAM', share(l?.mem?.used, l?.mem?.total)) : ''}${amb ? `<span class="m"><span class="k">Zuluft</span><span class="v">${unit(amb.value, amb.unit || '°C')}</span></span>` : ''}</div>
+    <div class="u-m">${n ? meter('CPU', l && num(l.cpu) != null ? l.cpu * 100 : null) + meter('RAM', share(l?.mem?.used, l?.mem?.total)) : ''}${amb ? `<span class="m"><span class="k">Zuluft</span><span class="v">${esc(unit(amb.value, amb.unit || '°C'))}</span></span>` : ''}</div>
     ${wattHtml(d)}
     ${full ? `<div class="u-act btns">${powerButtons(d)}</div>` : ''}
     <span class="ear r" aria-hidden="true"></span></article>`;
 }
-const rack = (list, full) => list.length ? `<div class="rack">${list.map(d => rackUnit(d, full)).join('')}</div>` : '<p class="empty">Noch keine Server. Lege unter „Geräte“ den ersten an.</p>';
+const rack = (list, full) => list.length ? `<div class="rack">${list.map(d => rackUnit(d, full)).join('')}</div>` : '<p class="empty">Noch keine Server. <a href="#/geraete">Unter „Geräte“ anlegen</a></p>';
 
 function powerBox() {
   const ms = meters(); if (!ms.length) return '<p class="empty">Kein Gerät misst Strom.</p>';
@@ -82,8 +89,8 @@ pages[''] = {
     Power.warm();
     const gs = guests(), cs = containers(), ev = arr(S.events).filter(e => !e.noise);
     const sum = `<a href="#/gaeste">${cluster() ? `${gs.filter(g => g.status === 'running').length} von ${gs.length} Gästen laufen` : 'Gäste: –'}</a><a href="#/container">${cs.filter(c => c.state === 'running').length} von ${cs.length} Containern laufen</a><a href="#/logs/alle">${ev.length ? `${ev.length} auffällige Logzeilen in der letzten Stunde` : 'Logs unauffällig'}</a>`;
-    return head('Übersicht', `<span class="sums">${sum}</span>`) + findingsHtml() +
-      `<div class="cols"><div>${sec('Server', rack(servers()), '<a href="#/server">Alle Details</a>')}${things().length ? sec('Steckdosen, Netzwerk, Sonstiges', `<ul class="things">${things().map(thingUnit).join('')}</ul>`, '', '', 'things') : ''}</div><div>${sec('Strom', powerBox(), '<a href="#/strom">Verlauf</a>')}${sec('Speicher', storageBox())}</div></div>` +
+    return head('Übersicht', `<span class="sums">${sum}</span>`) + firstSteps() + findingsHtml() +
+      (devices().length || pveStorages().length ? `<div class="cols"><div>${sec('Server', rack(servers()), '<a href="#/server">Alle Details</a>')}${things().length ? sec('Steckdosen, Netzwerk, Sonstiges', `<ul class="things">${things().map(thingUnit).join('')}</ul>`, '', '', 'things') : ''}</div><div>${sec('Strom', powerBox(), '<a href="#/strom">Verlauf</a>')}${sec('Speicher', storageBox())}</div></div>` : '') +
       sec('Dienste', servicesHtml(), `<form class="find-svc" id="svcform" role="search"><label class="vh" for="svcq">Dienste filtern, Enter sucht im Web</label><input type="search" id="svcq" placeholder="Filtern, Enter sucht im Web" autocomplete="off"></form>`);
   },
   after(first) {

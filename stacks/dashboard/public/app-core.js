@@ -28,7 +28,7 @@ const bits = B => scaled(num(B) == null ? null : B * 8, 1000, ['bit/s', 'kbit/s'
 const bps = B => scaled(B, 1000, ['B/s', 'KB/s', 'MB/s', 'GB/s']);
 const speed = m => num(m) == null ? DASH : m >= 1000 ? nf(m / 1000, m % 1000 ? 1 : 0) + ' Gbit' : nf(m) + ' Mbit';
 function dur(s) {
-  if (typeof s === 'string') return s || DASH;
+  if (typeof s === 'string') return esc(s) || DASH;
   if (num(s) == null) return DASH; s = Math.floor(s);
   const d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60);
   return d ? `${d} T ${h} h` : h ? `${h} h ${m} min` : m ? `${m} min` : `${s} s`;
@@ -92,6 +92,7 @@ function toast(msg, kind = 'ok') {
   const d = document.createElement('div'); d.className = 'toast ' + kind;
   const p = document.createElement('p'); p.textContent = msg;
   const b = document.createElement('button'); b.type = 'button'; b.className = 'btn quiet'; b.textContent = 'Schließen'; b.onclick = () => d.remove();
+  if (kind === 'bad') d.setAttribute('role', 'alert');
   d.append(p, b); $('toasts').append(d);
   while ($('toasts').children.length > 4) $('toasts').firstChild.remove();
   if (kind !== 'bad') setTimeout(() => d.remove(), 5000);
@@ -99,20 +100,23 @@ function toast(msg, kind = 'ok') {
 
 // ---------- Dialoge
 // build(dlg, close) füllt den Dialog; das Ergebnis von close(x) wird zurückgegeben, Abbruch = null.
+let dlgCount = 0;   // Dialoge können übereinander liegen (Anmeldung über einem Formular)
 function openDialog(title, build, cls = '') {
   return new Promise(resolve => {
-    const dlg = document.createElement('dialog'); dlg.className = cls; dlg.setAttribute('aria-labelledby', 'dlg-title');
+    const dlg = document.createElement('dialog'), tid = 'dlg-title-' + ++dlgCount; dlg.className = cls; dlg.setAttribute('aria-labelledby', tid);
     let result = null;
     const close = x => { result = x; dlg.close(); };
-    dlg.innerHTML = `<form novalidate><h2 id="dlg-title">${esc(title)}</h2><div class="dlg-body"></div><p class="dlg-err" role="alert" hidden></p><div class="dlg-foot"></div></form>`;
+    dlg.innerHTML = `<form novalidate><h2 id="${tid}">${esc(title)}</h2><div class="dlg-body"></div><div class="dlg-end"><p class="dlg-err" role="alert" hidden></p><div class="dlg-foot"></div></div></form>`;
     dlg.addEventListener('close', () => { dlg.remove(); resolve(result); });
     build({ dlg, form: dlg.querySelector('form'), body: dlg.querySelector('.dlg-body'), foot: dlg.querySelector('.dlg-foot'), close,
-      error(m) { const p = dlg.querySelector('.dlg-err'); p.textContent = m || ''; p.hidden = !m; } });
+      error(m) { if (m && !dlg.isConnected) return toast(m, 'bad'); const p = dlg.querySelector('.dlg-err'); p.textContent = m || ''; p.hidden = !m; } });   // inzwischen geschlossen: als Meldung zeigen
     document.body.append(dlg); dlg.showModal();
     dlg.querySelector('[data-first]')?.focus();
     dlg.addEventListener('click', e => { if (e.target.closest('[data-cancel]')) { e.preventDefault(); close(null); } });
   });
 }
+// Zurück-Taste: offene Dialoge gehören zur alten Seite
+const closeDialogs = () => document.querySelectorAll('dialog[open]').forEach(d => d.close());
 // word gesetzt = Text muss eingetippt werden
 const confirmDialog = ({ title, text, warn, word, ok, danger }) => openDialog(title, d => {
   d.body.innerHTML = `${text ? `<p>${esc(text)}</p>` : ''}${warn ? `<p class="note warn">${esc(warn)}</p>` : ''}` +
@@ -146,7 +150,7 @@ async function api(method, url, body) {
     return http(method, url, body);
   }
 }
-async function loadMe() { try { me = await http('GET', '/api/me', null, 8000); } catch { /* beim nächsten Mal */ } }
+async function loadMe() { try { const m = await http('GET', '/api/me', null, 8000); if (m.mode) me = m; } catch { /* beim nächsten Mal */ } }
 let loginOpen = null;
 function login() {
   return loginOpen ??= openDialog('Anmelden', d => {
@@ -169,10 +173,10 @@ const gatedCache = new Map();
 const clearGated = () => gatedCache.clear();
 function gated(url, maxAge = Infinity) {
   let c = gatedCache.get(url);
-  if (!c) gatedCache.set(url, c = { status: 'load', data: null, error: null, at: 0, busy: false });
+  if (!c) gatedCache.set(url, c = { url, status: 'load', data: null, error: null, at: 0, busy: false });
   if (!me) return c;
   if (me.mode === 'password' && !me.authed) { c.status = 'auth'; return c; }
-  if (!c.busy && Date.now() - c.at > maxAge || !c.at && !c.busy) refresh(url, c);
+  if (!c.busy && (!c.at || c.status === 'auth' || Date.now() - c.at > maxAge)) refresh(url, c);   // auth: inzwischen in einem anderen Tab angemeldet
   return c;
 }
 async function refresh(url, c = gatedCache.get(url)) {
@@ -186,13 +190,13 @@ const reload = url => { const c = gatedCache.get(url); if (c && !c.busy) refresh
 function gate(c) {
   if (c.status === 'auth') return '<div class="gate"><p>Das ist nur nach Anmeldung sichtbar.</p><button type="button" class="btn primary" data-act="login">Anmelden</button></div>';
   if (c.data) return null;
-  if (c.status === 'err') return `<div class="gate"><p class="t-crit">${esc(c.error)}</p></div>`;
+  if (c.status === 'err') return `<div class="gate"><p class="t-crit">${esc(c.error)}</p>${me?.mode === 'off' ? '' : btn(c.busy ? 'Lädt …' : 'Erneut versuchen', 'reload', { url: c.url })}</div>`;
   return '<p class="empty">Lade …</p>';
 }
 
 // ---------- Kleine Bausteine
 const led = (cls, label) => `<span class="led ${cls}" ${label ? `role="img" aria-label="${esc(label)}" title="${esc(label)}"` : 'aria-hidden="true"'}></span>`;
-const btn = (label, act, data = {}, cls = '') => `<button type="button" class="btn ${cls}" data-act="${act}" ${Object.entries(data).map(([k, v]) => `data-${k}="${esc(v)}"`).join(' ')} ${me?.mode === 'off' && act !== 'reload' ? 'disabled title="Aktionen sind gesperrt: ADMIN_PASSWORD ist nicht gesetzt"' : ''}>${esc(label)}</button>`;
+const btn = (label, act, data = {}, cls = '') => `<button type="button" class="btn ${cls}" data-act="${act}" data-k="b-${esc(act + (data.op ?? data.on ?? ''))}" ${Object.entries(data).map(([k, v]) => `data-${k}="${esc(v)}"`).join(' ')} ${me?.mode === 'off' && act !== 'reload' ? 'disabled title="Aktionen sind gesperrt: ADMIN_PASSWORD ist nicht gesetzt"' : ''}>${esc(label)}</button>`;
 const lock = '<span class="lock"><svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M4 7V5a4 4 0 0 1 8 0v2h1v7H3V7zm2 0h4V5a2 2 0 0 0-4 0z" fill="currentColor"/></svg>geschützt</span>';
 const level = (p, warn = 75, crit = 90) => p == null ? '' : p >= crit ? 'crit' : p >= warn ? 'warn' : '';
 const bar = (p, w, c) => `<span class="bar ${level(p, w, c)}" aria-hidden="true"><i style="width:${p == null ? 0 : Math.max(0, Math.min(100, p)).toFixed(1)}%"></i></span>`;
@@ -207,15 +211,18 @@ function spark(series, { max, colors, h = 44, label = '' }) {
   }).join('') + '</svg>';
 }
 const ICON_CDN = 'https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/svg/';
-const deadIcons = new Set();
+const deadIcons = new Set(), goodIcons = new Set();   // bis ein Bild da ist (oder ohne Internet) steht der Anfangsbuchstabe
 function icon(name, label) {
   const src = name ? ICON_CDN + encodeURIComponent(name) + '.svg' : null;
-  return `<span class="icon" aria-hidden="true">${src && !deadIcons.has(src) ? `<img src="${esc(src)}" alt="" loading="lazy" width="26" height="26">` : esc((String(label || '?').trim()[0] || '?').toUpperCase())}</span>`;
+  return `<span class="icon" aria-hidden="true">${src && goodIcons.has(src) ? '' : esc(([...String(label || '?').trim()][0] || '?').toUpperCase())}${src && !deadIcons.has(src) ? `<img src="${esc(src)}" alt="" loading="lazy" width="26" height="26">` : ''}</span>`;
 }
-document.addEventListener('error', e => {
+let iconRaf = 0;
+const iconDone = set => e => {
   const i = e.target; if (i?.localName !== 'img' || !i.parentElement?.classList.contains('icon')) return;
-  deadIcons.add(i.src); render();
-}, true);
+  set.add(i.src); iconRaf ||= requestAnimationFrame(() => { iconRaf = 0; render(); });   // viele Bilder, ein Neuzeichnen
+};
+document.addEventListener('load', iconDone(goodIcons), true);
+document.addEventListener('error', iconDone(deadIcons), true);
 const table = (cls, head, rows, empty) => rows.length ? `<table class="tbl ${cls}"><thead><tr>${head.map(h => `<th scope="col">${h}</th>`).join('')}</tr></thead><tbody>${rows.join('')}</tbody></table>` : `<p class="empty">${esc(empty)}</p>`;
 const td = (label, html, cls = '') => `<td data-l="${esc(label)}" class="${cls}">${html}</td>`;
 const stat = (label, value, sub = '', cls = '') => `<div class="stat ${cls}"><span class="k">${esc(label)}</span><span class="v">${value}</span>${sub ? `<span class="s">${sub}</span>` : ''}</div>`;

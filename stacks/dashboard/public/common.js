@@ -8,7 +8,7 @@ function bytes(b, d = 1) { if (b == null || isNaN(b)) return '–'; const u = ['
 function bits(Bps) { let b = (Bps || 0) * 8; const u = ['bit/s', 'kbit/s', 'Mbit/s', 'Gbit/s']; let i = 0; while (b >= 1000 && i < u.length - 1) { b /= 1000; i++; } return (b < 10 && i ? b.toFixed(1) : Math.round(b)) + ' ' + u[i]; }
 function bps(Bps) { let b = Bps || 0; const u = ['B/s', 'KB/s', 'MB/s', 'GB/s']; let i = 0; while (b >= 1000 && i < u.length - 1) { b /= 1000; i++; } return (b < 10 && i ? b.toFixed(1) : Math.round(b)) + ' ' + u[i]; }
 function dur(s) { s = Math.floor(s); const d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60); return d ? `${d}d ${h}h` : h ? `${h}h ${m}m` : `${m}m`; }
-function ago(ts) { const s = Math.max(0, (Date.now() - ts) / 1000); return s < 60 ? `${Math.round(s)}s ago` : s < 3600 ? `${Math.round(s / 60)}m ago` : s < 86400 ? `${Math.round(s / 3600)}h ago` : `${Math.round(s / 86400)}d ago`; }
+function ago(ts) { const s = Math.max(0, (srvNow() - ts) / 1000); return s < 60 ? `${Math.round(s)}s ago` : s < 3600 ? `${Math.round(s / 60)}m ago` : s < 86400 ? `${Math.round(s / 3600)}h ago` : `${Math.round(s / 86400)}d ago`; }
 const pct = (u, t) => t ? u / t * 100 : 0;
 const hot = p => p >= 90 ? cssVar('--bad') : p >= 75 ? cssVar('--warn') : null;
 
@@ -53,11 +53,21 @@ function serviceStatus(sv, s) {
 // Primary node = first online agent; used for cluster-wide info (storage, guests, quorum).
 const primary = s => Object.values(s.nodes).find(n => n.online && n.slow) || null;
 
+let skew = 0;                       // server time minus browser time: TVs often have a wrong clock
+const srvNow = () => Date.now() + skew;
 function poll(render, ms = 2000) {
   let fails = 0;
   const tick = async () => {
-    try { const r = await fetch('/api/state', { cache: 'no-store' }); render(await r.json(), null); fails = 0; }
-    catch (e) { if (++fails > 2) render(null, 'Dashboard backend unreachable – retrying…'); }
+    const ac = new AbortController(), t = setTimeout(() => ac.abort(), 10000);   // a request that hangs must not freeze the wall
+    let s = null, why = null;
+    try {
+      const r = await fetch('/api/state', { cache: 'no-store', signal: ac.signal }); why = r.status === 401 ? 'login' : null;
+      if (r.ok) s = await r.json();
+    } catch { /* counted below */ }
+    clearTimeout(t);
+    if (s) { fails = 0; if (s.now) skew = s.now - Date.now(); }
+    else if (why || ++fails > 2) render(null, why || 'offline');
+    try { if (s) render(s, null); } catch (e) { console.error(e); }
     setTimeout(tick, ms);
   };
   tick();

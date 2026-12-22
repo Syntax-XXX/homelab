@@ -125,7 +125,7 @@ function findings() {
   }
   const ctBad = new Set(containers().filter(c => ctState(c).cls === 'crit' || ![null, 0, 137, 143].includes(exitCode(c))).map(c => c.key));
   for (const sv of arr(S.services)) if (!sv.pveNode && svcState(sv) === 'crit' && !ctBad.has(sv.container)) add(2, sv.name, S.kuma?.[sv.kuma]?.status === 0 ? 'Uptime Kuma meldet den Dienst als gestört' : 'Container läuft nicht', sv.container ? '#/logs/' + sv.container : null);
-  for (const [k, v] of Object.entries(S.errors || {})) if (v && !said.has(k) && ![...said].some(x => x && x !== 'docker' && (String(v).includes(x)))) add(1, 'Abfrage ' + k, String(v), null);
+  for (const [k, v] of Object.entries(S.errors || {})) if (v && !said.has(k) && ![...said].some(x => x && x !== 'docker' && (String(v).includes(x)))) add(/^[A-Z]/.test(k) ? 2 : 1, /^[A-Z]/.test(k) ? k : 'Abfrage ' + k, String(v), null);   // groß geschrieben: Meldung des Servers selbst
   return out.sort((a, b) => b.sev - a.sev);
 }
 // Proxmox-Speicher aller Knoten, gemeinsame nur einmal
@@ -147,23 +147,27 @@ function checkPending() {
     if (!p.sent) continue;
     let ok = false; try { ok = p.done(p); } catch { /* Ziel gerade nicht im Zustand */ }
     if (ok) { pending.delete(k); toast(`${p.label}: erledigt.`); }
-    else if (Date.now() - p.t > PEND_MS) { pending.delete(k); toast(`${p.label}: nach 90 Sekunden noch keine Änderung zu sehen. Der Vorgang kann weiterlaufen.`, 'warn'); }
+    else if (Date.now() - p.t > (p.slow ? 10 * 60000 : PEND_MS)) { pending.delete(k); toast(`${p.label}: nach ${p.slow ? '10 Minuten' : '90 Sekunden'} noch keine Änderung zu sehen. Der Vorgang kann weiterlaufen.`, 'warn'); }
   }
 }
-const pendHtml = key => { const p = pending.get(key); return p ? `<span class="pend"><span class="pend-b" aria-hidden="true"></span>${esc(p.label)}: ${p.sent ? `warte auf Änderung (${Math.round((Date.now() - p.t) / 1000)} s)` : 'wird gesendet …'}</span>` : ''; };
+const pendHtml = key => { const p = pending.get(key); return p ? `<span class="pend" tabindex="-1" data-k="pend"><span class="pend-b" aria-hidden="true"></span>${esc(p.label)}: ${p.sent ? `${p.slow ? 'läuft noch' : 'warte auf Änderung'} (${Math.round((Date.now() - p.t) / 1000)} s)` : 'wird gesendet …'}</span>` : ''; };
 const upSecs = s => { const m = /^Up (?:(Less than a|About an?|\d+)) (second|minute|hour|day|week|month)/.exec(s || ''); return m ? (/^\d/.test(m[1]) ? +m[1] : m[1][0] === 'L' ? 0 : 1) * { second: 1, minute: 60, hour: 3600, day: 86400, week: 604800, month: 2592000 }[m[2]] : null; };
 
-async function act({ dialog, key, label, url, body, done, after }) {
-  if (key && pending.has(key)) return;
+const running = new Set();   // Anfragen unterwegs: ein Doppelklick schickt nichts zweimal
+async function act({ dialog, key, label, url, body, done, after, still }) {
+  const once = url + JSON.stringify(body);
+  if (key && pending.has(key) || running.has(once)) return;
   if (dialog && !await confirmDialog(dialog)) return;
+  if (S && still && !still()) return toast(`${label}: nicht ausgeführt, der Zustand hat sich inzwischen geändert.`, 'warn');
+  if (key && pending.has(key) || running.has(once)) return; running.add(once);
   if (key) { pend(key, label, done); render(); }
   try {
     const r = await api('POST', url, body);
-    const p = key && pending.get(key); if (p) { p.sent = true; p.t = Date.now(); }
+    const p = key && pending.get(key); if (p) { p.sent = true; p.t = Date.now(); if (r.pending) { p.slow = true; toast(`${label}: angenommen, läuft noch. Das kann einige Minuten dauern.`); } }   // Proxmox-Aufgabe nach 30 s nicht fertig
     if (!key) toast(`${label}: erledigt.`);
     after?.(r); pollNow();
-  } catch (e) { if (key) pending.delete(key); toast(`${label}: ${e.message}`, 'bad'); }
-  render();
+  } catch (e) { if (key) pending.delete(key); toast(`${label}: ${e.message}`, e.status === 409 ? 'warn' : 'bad'); }
+  running.delete(once); render();
 }
 
 const POWER = {
@@ -190,10 +194,10 @@ const actions = {
   power(b) {
     const d = deviceById(b.dataset.id), op = b.dataset.op; if (!d || !POWER[op]) return;
     const [label, hard, target] = POWER[op], up0 = nodeOf(d)?.live?.uptime, node = nodeOf(d);
-    const running = op === 'on' || !d.node ? [] : guests().filter(g => g.node === d.node && g.status === 'running');
-    act({ key: devKey(d), label: `${devName(d)}: ${label}`, url: `/api/devices/${encodeURIComponent(d.id)}/power`, body: { op, confirm: d.id },
+    const busy = op === 'on' || !d.node ? [] : guests().filter(g => g.node === d.node && g.status === 'running');
+    act({ key: devKey(d), label: `${devName(d)}: ${label}`, url: `/api/devices/${encodeURIComponent(d.id)}/power`, body: { op, confirm: d.id }, still: () => { const x = deviceById(d.id); return x && powerOps(x).includes(op); },
       dialog: { title: `${devName(d)}: ${label}`, text: `${devName(d)} ${POWER_TEXT[op]}`, word: hard ? d.id : null, danger: hard, ok: label,
-        warn: running.length ? `Betroffen ${running.length === 1 ? 'ist 1 laufender Gast' : `sind ${running.length} laufende Gäste`}: ${running.map(guestName).join(', ')}.` : d.group === 'thing' && d.node && op !== 'on' ? `An diesem Gerät hängt ${d.node}.` : '' },
+        warn: busy.length ? `Betroffen ${busy.length === 1 ? 'ist 1 laufender Gast' : `sind ${busy.length} laufende Gäste`}: ${busy.slice(0, 12).map(guestName).join(', ')}${busy.length > 12 ? ` und ${busy.length - 12} weitere` : ''}.` : d.group === 'thing' && d.node && op !== 'on' ? `An diesem Gerät hängt ${d.node}.` : '' },
       done(p) {
         const x = deviceById(d.id); if (target) return x.power === target || target === 'on' && !!nodeOf(x)?.online;
         const n = nodeOf(x); if (x.power === 'off' || node?.online && n && !n.online) p.down = true;
@@ -213,14 +217,14 @@ const actions = {
   guest(b) {
     const g = guests().find(x => String(x.vmid) === b.dataset.id), op = b.dataset.op; if (!g || !GUEST[op]) return;
     const [label, text] = GUEST[op], hard = op === 'stop', id = String(g.vmid), up0 = g.uptime;
-    act({ key: 'guest:' + id, label: `${guestName(g)}: ${label}`, url: `/api/guests/${encodeURIComponent(id)}`, body: hard ? { op, confirm: id } : { op },
+    act({ key: 'guest:' + id, label: `${guestName(g)}: ${label}`, url: `/api/guests/${encodeURIComponent(id)}`, body: hard ? { op, confirm: id } : { op }, still: () => { const x = guests().find(y => String(y.vmid) === id); return x && guestOps(x).includes(op); },
       dialog: { title: `${guestName(g)} (${id}): ${label}`, text, word: hard ? id : null, danger: hard, ok: label },
       done(p) { const x = guests().find(y => String(y.vmid) === id); if (op === 'start') return x.status === 'running'; if (op !== 'reboot') return x.status !== 'running'; if (x.status !== 'running') p.down = true; return x.status === 'running' && (p.down || x.uptime < up0); } });
   },
   container(b) {
     const c = containers().find(x => x.key === b.dataset.id), op = b.dataset.op; if (!c || !CT[op]) return;
     const up0 = upSecs(c.status);
-    act({ key: 'ct:' + c.key, label: `${c.name}: ${CT[op][0]}`, url: '/api/containers', body: { key: c.key, op },
+    act({ key: 'ct:' + c.key, label: `${c.name}: ${CT[op][0]}`, url: '/api/containers', body: { key: c.key, op }, still: () => { const x = containers().find(y => y.key === c.key); return x && ctOps(x).includes(op); },
       dialog: { title: `${c.name}: ${CT[op][0]}`, text: `Der Container ${c.key} ${CT[op][1]}`, ok: CT[op][0], danger: op === 'stop' },
       done(p) { const x = containers().find(y => y.key === c.key), run = x.state === 'running'; if (op === 'start') return run; if (op === 'stop') return !run; if (!run) p.down = true; const u = upSecs(x.status); return run && (p.down || u != null && u < 60 && (up0 >= 60 || u < up0)); } });
   },
@@ -230,16 +234,16 @@ const GUEST = {
   reboot: ['Neu starten', 'Das Betriebssystem im Gast wird sauber neu gestartet.'], stop: ['Hart stoppen', 'Der Gast wird sofort beendet, als würde man den Stecker ziehen. Ungespeicherte Daten gehen verloren.'],
 };
 const CT = { start: ['Starten', 'wird gestartet.'], restart: ['Neu starten', 'wird beendet und neu gestartet.'], stop: ['Stoppen', 'wird beendet und bleibt aus, bis du ihn wieder startest.'] };
+const guestOps = g => g.status === 'running' ? guestLocked(g) ? [] : ['shutdown', 'reboot', 'stop'] : g.status === 'stopped' ? ['start'] : [];
+const ctOps = c => c.state === 'running' || c.state === 'restarting' || c.state === 'paused' ? ctLocked(c) ? [] : ['restart', 'stop'] : ['start'];
 function guestButtons(g) {
   const p = pendHtml('guest:' + g.vmid); if (p) return p;
   if (g.template) return '<span class="muted">Vorlage</span>';
   if (!S.nodes?.[g.node]?.online && !primary() || g.status === 'unknown') return '<span class="muted">Knoten aus</span>';
-  const ops = g.status === 'running' ? guestLocked(g) ? [] : ['shutdown', 'reboot', 'stop'] : g.status === 'stopped' ? ['start'] : [];
-  return (guestLocked(g) ? lock : '') + ops.map(o => btn(GUEST[o][0], 'guest', { id: g.vmid, op: o }, o === 'stop' ? 'danger' : '')).join('');
+  return (guestLocked(g) ? lock : '') + guestOps(g).map(o => btn(GUEST[o][0], 'guest', { id: g.vmid, op: o }, o === 'stop' ? 'danger' : '')).join('');
 }
 function ctButtons(c) {
   const p = pendHtml('ct:' + c.key); if (p) return p;
   if (S.hosts?.[c.host]?.online === false) return '<span class="muted">Host aus</span>';
-  const ops = c.state === 'running' || c.state === 'restarting' ? ctLocked(c) ? [] : ['restart', 'stop'] : ['start'];
-  return (ctLocked(c) ? lock : '') + ops.map(o => btn(CT[o][0], 'container', { id: c.key, op: o }, o === 'stop' ? 'danger' : '')).join('');
+  return (ctLocked(c) ? lock : '') + ctOps(c).map(o => btn(CT[o][0], 'container', { id: c.key, op: o }, o === 'stop' ? 'danger' : '')).join('');
 }

@@ -42,7 +42,8 @@ const Logs = {
     this.close(); this.issues = ''; this.endedAt = 0;
     if (!keep) { this.el.textContent = ''; this.lastTs = 0; this.lastMsgs.clear(); }
     if (this.sel === 'alle') return this.showIssues();
-    if (!containers().some(c => c.key === this.sel)) return this.note('Diesen Container gibt es nicht (mehr).');
+    this.missing = !containers().some(c => c.key === this.sel);
+    if (this.missing) return this.note('Diesen Container gibt es nicht (mehr).');
     if (me?.mode === 'password' && !me.authed) { this.state = 'nicht angemeldet'; this.el.innerHTML = gate({ status: 'auth' }); return this.counter(); }
     if (!keep) this.note('Verbinde …'); this.state = 'verbinde';
     const es = this.es = new EventSource(`/api/logs?c=${encodeURIComponent(this.sel)}&tail=400`);
@@ -63,11 +64,11 @@ const Logs = {
     es.addEventListener('end', () => { es.close(); this.endedAt = Date.now(); this.state = 'Ausgabe beendet'; this.counter(); });
     es.onerror = async ev => {
       if (this.es !== es || this.endedAt) return;
-      if (ev.data) { es.close(); let m = ''; try { m = JSON.parse(ev.data).msg; } catch { /* ohne Text */ } this.state = 'Fehler: ' + (m || 'Verbindung abgebrochen'); return this.counter(); }
+      if (ev.data) { es.close(); let m = ''; try { m = JSON.parse(ev.data).msg; } catch { /* ohne Text */ } this.state = 'Fehler: ' + (m || 'Verbindung abgebrochen'); this.endedAt = Date.now(); this.counter(); await loadMe(); if (this.es === es && this.el && me?.mode === 'password' && !me.authed) this.open(); return; }   // z. B. in einem anderen Tab abgemeldet
       this.state = 'getrennt, verbinde neu'; this.counter();
       if (es.readyState !== 2) return;            // Browser verbindet selbst neu
       this.endedAt = Date.now(); await loadMe();  // endgültig abgelehnt: abgemeldet oder Server neu gestartet
-      if (me?.mode === 'password' && !me.authed) this.open();
+      if (this.es === es && this.el && me?.mode === 'password' && !me.authed) this.open();
     };
   },
   select(k) { if (k === this.sel && this.el?.childNodes.length) return; this.sel = k; store.set('logs.sel', k); if (this.el) this.open(); },
@@ -80,8 +81,9 @@ pages.logs = {
   title: 'Logs', key: () => 'logs', wide: true,
   render(a) {
     const want = a.length ? a.join('/') : null; if (want) { Logs.sel = want; store.set('logs.sel', want); }
+    else if (containers().length && !containers().some(x => x.key === Logs.sel)) Logs.sel = 'alle';   // gemerkter Container ist weg
     const cs = containers(), issues = arr(S.events).filter(e => !e.noise).length, f = Logs.filter.toLowerCase(), c = cs.find(x => x.key === Logs.sel), cur = k => Logs.sel === k ? 'aria-current="true"' : '';
-    const item = x => `<li data-k="l-${esc(x.key)}"><a class="ci" ${cur(x.key)} href="${esc(logHref(x.key))}">${led(ctState(x).cls)}<span class="nm">${esc(x.name)}</span><span class="n ${x.logs?.errors ? 't-crit' : ''}">${x.logs?.errors ? nf(x.logs.errors) + ' Fehler' : num(x.stats?.cpu) != null ? pc(x.stats.cpu * 100, 1) : ''}</span></a></li>`;
+    const item = x => `<li data-k="l-${esc(x.key)}"><a class="ci" ${cur(x.key)} href="${esc(logHref(x.key))}">${led(ctState(x).cls, ctState(x).label)}<span class="nm" title="${esc(x.name)}">${esc(x.name)}</span><span class="n ${x.logs?.errors ? 't-crit' : ''}">${x.logs?.errors ? nf(x.logs.errors) + ' Fehler' : num(x.stats?.cpu) != null ? pc(x.stats.cpu * 100, 1) : ''}</span></a></li>`;
     const hosts = [...new Set(cs.map(x => x.host))], all = `<li><a class="ci" ${cur('alle')} href="#/logs/alle">${led(issues ? 'warn' : 'ok')}<span class="nm">Alle Auffälligkeiten</span><span class="n">${nf(issues)}</span></a></li>`;
     const h = arr(c?.hist), dz = safeUrl(S.dozzleUrl), ms = (l, v, s) => `<figure><figcaption><span>${l}</span><b>${v}</b></figcaption>${s}</figure>`;
     return head('Logs', '', dz ? link(dz, 'Dozzle öffnen') : '') + `<div class="logs">
@@ -103,6 +105,7 @@ pages.logs = {
     }
     $('csel').value = Logs.sel;
     const auth = !!me?.authed;
+    if (Logs.missing && containers().some(c => c.key === Logs.sel)) Logs.shown = null;   // Containerliste kam erst später oder der Container ist wieder da
     if (Logs.shown !== Logs.sel || Logs.sel !== 'alle' && Logs.auth !== auth) { Logs.shown = Logs.sel; Logs.auth = auth; Logs.follow = true; Logs.open(); render(); }
     else if (Logs.sel === 'alle') Logs.showIssues();
     else if (Logs.endedAt && Date.now() - Logs.endedAt > 4000 && containers().find(c => c.key === Logs.sel)?.state === 'running') Logs.open(true);

@@ -9,10 +9,10 @@ addEventListener('beforeunload', e => { if (schedDirty()) e.preventDefault(); })
 pages.zeitplaene = {
   title: 'Zeitpläne',
   render() {
-    const c = gated(Sched.url), g = gate(c), h = head('Zeitpläne', 'Geräte zu festen Zeiten einschalten oder herunterfahren, Ortszeit Berlin'); if (g) return h + g;
-    if (!Sched.draft || !schedDirty() && Sched.src !== c.data) { Sched.src = c.data; Sched.draft = structuredClone(arr(c.data.schedules)); Sched.base = JSON.stringify(Sched.draft); Sched.keys = Sched.draft.map(() => ++Sched.n); }
+    const c = gated(Sched.url, 30000), g = gate(c), h = head('Zeitpläne', 'Geräte zu festen Zeiten einschalten oder herunterfahren, Ortszeit Berlin'); if (g) return h + g;
+    if (!Sched.draft || !schedDirty() && Sched.src !== c.data && Sched.base !== JSON.stringify(arr(c.data.schedules))) { Sched.src = c.data; Sched.draft = structuredClone(arr(c.data.schedules)); Sched.base = JSON.stringify(Sched.draft); Sched.keys = Sched.draft.map(() => ++Sched.n); }
     const T = schedTargets(), dirty = schedDirty(), dis = me?.mode === 'off' ? 'disabled' : '';
-    return h + (Sched.draft.length ? `<ul class="scheds">${Sched.draft.map((s, i) => {
+    return h + errLine(c) + (Sched.draft.length ? `<ul class="scheds">${Sched.draft.map((s, i) => {
       const d = deviceById(s.server), k = Sched.keys[i], ops = d ? schedOps(d) : [];
       return `<li class="${s.enabled ? '' : 'is-off'}" data-k="z-${k}"><label class="flt"><span>Gerät</span><select data-z="${i}" data-key="server">${T.some(x => x.id === s.server) ? '' : `<option value="${esc(s.server)}" selected>${esc(s.server || 'bitte wählen')}${s.server ? ' (nicht schaltbar)' : ''}</option>`}${T.map(x => `<option value="${esc(x.id)}" ${x.id === s.server ? 'selected' : ''}>${esc(devName(x))}</option>`).join('')}</select></label>
         <label class="flt"><span>Aktion</span><select data-z="${i}" data-key="op">${[...new Set([...ops, s.op])].map(o => `<option value="${esc(o)}" ${o === s.op ? 'selected' : ''}>${esc(POWER[o]?.[0] || o)}</option>`).join('')}</select></label>
@@ -43,19 +43,27 @@ actions.zsave = async () => {
   const bad = Sched.draft.find(s => !s.server || !/^\d\d:\d\d$/.test(s.time) || !arr(s.days).length);
   if (bad) return toast(!bad.server ? 'Bitte überall ein Gerät wählen.' : !arr(bad.days).length ? `Der Zeitplan für ${devName(deviceById(bad.server) || { id: bad.server })} braucht mindestens einen Tag.` : `Der Zeitplan für ${devName(deviceById(bad.server) || { id: bad.server })} braucht eine Uhrzeit.`, 'bad');
   Sched.busy = true; render();
-  try { await api('PUT', Sched.url, { schedules: Sched.draft }); toast('Zeitpläne gespeichert.'); Sched.draft = null; const c = gatedCache.get(Sched.url); if (c) await refresh(Sched.url, c); else gated(Sched.url); }
+  try {
+    // gespeichert wird die ganze Liste: Änderungen aus einem anderen Fenster nicht still überschreiben
+    const plain = l => JSON.stringify(arr(l).map(({ lastRun, ...s }) => s)), cur = (await api('GET', Sched.url)).schedules;
+    if (plain(cur) !== plain(JSON.parse(Sched.base)) && !await confirmDialog({ title: 'Zeitpläne wurden anderswo geändert', text: 'Seit du diese Seite geöffnet hast, wurden Zeitpläne in einem anderen Fenster gespeichert. Speichern ersetzt sie durch deinen Stand.', ok: 'Trotzdem speichern', danger: true })) { Sched.busy = false; return render(); }
+    const sent = JSON.stringify(Sched.draft); await api('PUT', Sched.url, { schedules: JSON.parse(sent) }); toast('Zeitpläne gespeichert.');
+    if (JSON.stringify(Sched.draft) === sent) Sched.draft = null; else Sched.base = sent;   // währenddessen weiter bearbeitet: Eingaben behalten
+ const c = gatedCache.get(Sched.url); if (c) await refresh(Sched.url, c); else gated(Sched.url); }
   catch (e) { toast('Speichern fehlgeschlagen: ' + e.message, 'bad'); }
   Sched.busy = false; render();
 };
 
 let auditQ = '';
-const OPS = { on: 'ein', off: 'hart aus', soft: 'herunterfahren', reset: 'Neustart', cycle: 'aus und an', start: 'starten', stop: 'stoppen', shutdown: 'herunterfahren', reboot: 'neu starten', restart: 'neu starten', login: 'Anmeldung', logout: 'Abmeldung' };
+const OPS = { 'power on': 'Einschalten', 'power soft': 'Herunterfahren', 'power off': 'Hart ausschalten', 'power reset': 'Harter Neustart', 'power cycle': 'Aus und wieder an', 'guest start': 'Gast starten', 'guest shutdown': 'Gast herunterfahren', 'guest stop': 'Gast hart stoppen', 'guest reboot': 'Gast neu starten',
+  'container start': 'Container starten', 'container stop': 'Container stoppen', 'container restart': 'Container neu starten', 'uid on': 'Ortungslicht an', 'uid off': 'Ortungslicht aus', 'bmc reset': 'Verwaltung neu starten', 'device save': 'Gerät speichern', 'device delete': 'Gerät löschen', 'trust certificate': 'Zertifikat akzeptieren', 'media insert': 'Abbild einlegen', 'media eject': 'Abbild auswerfen', schedules: 'Zeitpläne speichern', login: 'Anmeldung' };
+const opText = a => OPS[a] || (/^boot /.test(a) ? 'Startgerät: ' + a.slice(5) : a || DASH);
 pages.protokoll = {
   title: 'Protokoll',
   render() {
     const url = '/api/audit', c = gated(url, 30000), g = gate(c), h = head('Protokoll', 'Wer hat wann was ausgelöst', g ? '' : btn('Neu laden', 'reload', { url })); if (g) return h + g;
-    const q = auditQ.trim().toLowerCase(), all = arr(c.data.entries), l = all.filter(e => !q || [e.user, e.ip, e.action, e.target, e.error].join(' ').toLowerCase().includes(q));
-    return h + errLine(c) + `<div class="filters"><label class="flt grow"><span>Suche</span><input type="search" id="auditq" placeholder="Benutzer, Ziel, Aktion" autocomplete="off"></label></div>` + table('audit', ['Zeit', 'Aktion', 'Ziel', 'Ergebnis', 'Benutzer', 'Adresse'], l.map(e => `<tr>${td('Zeit', esc(when(e.ts)), 'nw')}${td('Aktion', esc(OPS[e.action] || e.action || DASH), 'main')}${td('Ziel', esc(e.target || DASH), 'brk')}${td('Ergebnis', e.ok ? 'ausgeführt' : `<span class="t-crit">fehlgeschlagen</span>${e.error ? `<span class="s brk">${esc(e.error)}</span>` : ''}`)}${td('Benutzer', esc(e.user || DASH))}${td('Adresse', esc(e.ip || DASH), 'mono')}</tr>`), all.length ? 'Kein Eintrag passt zur Suche.' : 'Noch keine Einträge.');
+    const q = auditQ.trim().toLowerCase(), all = arr(c.data.entries), l = all.filter(e => !q || [e.user, e.ip, opText(e.action), e.target, e.error].join(' ').toLowerCase().includes(q));
+    return h + errLine(c) + `<div class="filters"><label class="flt grow"><span>Suche</span><input type="search" id="auditq" placeholder="Benutzer, Ziel, Aktion" autocomplete="off"></label></div>` + table('audit', ['Zeit', 'Aktion', 'Ziel', 'Ergebnis', 'Benutzer', 'Adresse'], l.map(e => `<tr>${td('Zeit', esc(when(e.ts)), 'nw')}${td('Aktion', esc(opText(e.action)), 'main')}${td('Ziel', esc(e.target || DASH), 'brk')}${td('Ergebnis', e.ok ? 'ausgeführt' : `<span class="t-crit">fehlgeschlagen</span>${e.error ? `<span class="s brk">${esc(e.error)}</span>` : ''}`)}${td('Benutzer', esc(e.user || DASH))}${td('Adresse', esc(e.ip || DASH), 'mono')}</tr>`), all.length ? 'Kein Eintrag passt zur Suche.' : 'Noch keine Einträge.');
   },
   after() { const q = $('auditq'); if (q && !q.oninput) { q.value = auditQ; q.oninput = () => { auditQ = q.value; render(); }; } },
 };
@@ -68,7 +76,7 @@ pages.geraete = {
   titleFor: a => deviceById(a[0])?.name || 'Geräte',
   render(a) {
     if (a[0]) return deviceDetail(a[0]);
-    const c = gated(DEV), dr = gated(DRV), g = gate(c) || gate(dr), h = head('Geräte', 'Hardware, die das Dashboard abfragt und steuert', g ? '' : btn('Gerät hinzufügen', 'devadd', {}, 'primary')); if (g) return h + g;
+    const c = gated(DEV, 30000), dr = gated(DRV), g = gate(c) || gate(dr), h = head('Geräte', 'Hardware, die das Dashboard abfragt und steuert', g ? '' : btn('Gerät hinzufügen', 'devadd', {}, 'primary')); if (g) return h + g;
     const drv = id => arr(dr.data.drivers).find(x => x.id === id), kind = x => KINDS[drv(x.driver)?.kind] ? drv(x.driver).kind : 'other';
     const rows = k => arr(c.data.devices).filter(x => kind(x) === k).map(x => {
       const d = deviceById(x.id), st = x.enabled === false ? { cls: 'off', label: 'deaktiviert' } : d ? devState(d) : { cls: 'off', label: 'noch keine Daten' };
@@ -76,7 +84,11 @@ pages.geraete = {
     });
     return h + errLine(c) + (Object.keys(KINDS).map(k => { const r = rows(k); return r.length ? sec(KINDS[k], table('devs', ['Gerät', 'Anbindung', 'Knoten', 'Status', 'Aktionen'], r, '')) : ''; }).join('') || '<p class="empty">Noch keine Geräte. Füge deinen ersten Server, ein NAS, eine Steckdose oder einen Switch hinzu.</p>');
   },
+  after(first, a) { if (wantNew && !a[0] && gatedCache.get(DEV)?.data && gatedCache.get(DRV)?.data) { wantNew = false; deviceForm(null); } },
+  leave() { wantNew = false; },
 };
+let wantNew = false;   // aus „Erste Schritte“: Formular öffnen, sobald (nach der Anmeldung) alles geladen ist
+actions.firstdev = () => { addEventListener('hashchange', () => { wantNew = true; render(); }, { once: true }); location.hash = '#/geraete'; };
 // Beim Zertifikat stehen beide Fingerabdrücke direkt im Dialog
 actions.trust = b => {
   const d = deviceById(b.dataset.id), cc = d?.certChanged; if (!cc?.new) return;
@@ -95,13 +107,16 @@ function deviceForm(cur) {
   return openDialog(cur ? `${devName(cur)} bearbeiten` : 'Gerät hinzufügen', d => {
     const known = drivers.some(x => x.id === cur?.driver), groups = Object.keys(KINDS).map(k => [k, drivers.filter(x => (KINDS[x.kind] ? x.kind : 'other') === k)]).filter(([, l]) => l.length);
     d.body.innerHTML = `<label class="fld"><span>Anbindung</span><select name="driver" ${cur ? '' : 'data-first'} required>${cur ? known ? '' : `<option value="${esc(cur.driver)}">${esc(cur.driver)} (unbekannt)</option>` : '<option value="">bitte wählen</option>'}${groups.map(([k, l]) => `<optgroup label="${KINDS[k]}">${l.map(x => `<option value="${esc(x.id)}">${esc(x.name)}</option>`).join('')}</optgroup>`).join('')}</select><small id="drvdesc"></small></label>
-      <div class="two"><label class="fld"><span>Kurzname (ID)</span><input name="id" maxlength="32" autocomplete="off" autocapitalize="off" spellcheck="false" ${cur ? 'readonly' : ''} required><small>${cur ? 'Lässt sich nachträglich nicht ändern.' : 'Kleinbuchstaben, Ziffern und Bindestrich'}</small></label><label class="fld"><span>Bezeichnung</span><input name="name" autocomplete="off"></label></div>
+      <div class="two"><label class="fld"><span>Bezeichnung</span><input name="name" maxlength="80" autocomplete="off" placeholder="z. B. Server im Keller"></label><label class="fld"><span>Kurzname (ID)</span><input name="id" maxlength="32" autocomplete="off" autocapitalize="off" spellcheck="false" ${cur ? 'readonly' : ''} required><small>${cur ? 'Lässt sich nachträglich nicht ändern.' : 'Entsteht aus der Bezeichnung. Kleinbuchstaben, Ziffern und Bindestrich, später nicht änderbar.'}</small></label></div>
       <div id="drvfields"></div>
       <div class="two"><label class="fld"><span>Proxmox-Knoten</span><input name="node" list="nodelist" autocomplete="off"><datalist id="nodelist">${Object.keys(S?.nodes || {}).map(n => `<option value="${esc(n)}">`).join('')}</datalist><small>Leer lassen, wenn keiner dazugehört. Bei Steckdosen: was daran hängt.</small></label><label class="fld"><span>Adresse der Weboberfläche</span><input name="mgmtUrl" type="url" placeholder="https://…" autocomplete="off"></label></div>
       <label class="chk"><input type="checkbox" name="enabled">Gerät abfragen</label><div id="testout" role="status"></div>`;
     d.foot.innerHTML = '<button type="button" class="btn" id="devtest">Verbindung testen</button><span class="grow"></span><button type="button" class="btn" data-cancel>Abbrechen</button><button type="submit" class="btn primary">Speichern</button>';
     const f = d.form.elements, vals = { ...(cur?.config || {}) }, secrets = new Set(arr(cur?.secretsSet)), q = s => d.dlg.querySelector(s);
     f.driver.value = cur?.driver || ''; f.id.value = cur?.id || ''; f.name.value = cur?.name || ''; f.node.value = cur?.node || ''; f.mgmtUrl.value = cur?.mgmtUrl || ''; f.enabled.checked = cur ? cur.enabled !== false : true;
+    // Kurzname folgt der Bezeichnung, bis man ihn selbst ändert
+    let auto = !cur; f.id.addEventListener('input', () => { auto = !f.id.value; });
+    f.name.addEventListener('input', () => { if (!auto) return; const base = f.name.value.toLowerCase().replace(/[äöüß]/g, c => ({ ä: 'ae', ö: 'oe', ü: 'ue', ß: 'ss' }[c])).replace(/[^a-z0-9]+/g, '-').replace(/^-+/, '').slice(0, 28).replace(/-+$/, ''); let id = base, n = 2; while (id && taken.has(id)) id = `${base}-${n++}`; f.id.value = id; });
     const fields = () => arr(drivers.find(x => x.id === f.driver.value)?.fields), input = x => f['cfg.' + x.key];
     const read = () => fields().forEach(x => { const i = input(x); if (i) vals[x.key] = x.type === 'bool' ? i.checked : i.value; });
     let shown = [];
@@ -120,7 +135,7 @@ function deviceForm(cur) {
     f.driver.onchange = () => { for (const x of shown) { const i = d.form.elements['cfg.' + x.key]; if (i) vals[x.key] = x.type === 'bool' ? i.checked : i.value; } secrets.clear(); if (cur && f.driver.value === cur.driver) arr(cur.secretsSet).forEach(k => secrets.add(k)); draw(); };
     draw();
     const body = () => {
-      read(); const id = f.id.value.trim(), fail = (el, m) => { d.error(m); el?.focus(); return null; };
+      read(); const id = f.id.value.trim(), fail = (el, m) => { d.error(m); el?.setAttribute('aria-invalid', 'true'); el?.focus(); return null; }; d.form.querySelectorAll('[aria-invalid]').forEach(x => x.removeAttribute('aria-invalid'));
       if (!f.driver.value) return fail(f.driver, 'Bitte eine Anbindung wählen.');
       if (!/^[a-z0-9][a-z0-9-]{0,31}$/.test(id)) return fail(f.id, 'Der Kurzname darf nur Kleinbuchstaben, Ziffern und Bindestriche enthalten und muss mit Buchstabe oder Ziffer beginnen.');
       if (!cur && taken.has(id)) return fail(f.id, `Den Kurznamen „${id}“ gibt es schon.`);

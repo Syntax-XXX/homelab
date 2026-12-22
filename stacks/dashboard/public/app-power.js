@@ -13,7 +13,7 @@ const Power = {
     if (this.busy && !force) return; this.busy = true; this.at = Date.now(); const r = this.range;
     await Promise.all(this.ids().map(async id => {
       try { const d = await http('GET', `/api/power?server=${encodeURIComponent(id)}&range=${r}`, null, 20000); if (r === this.range) { this.data[id] = { ...d, asked: r }; delete this.err[id]; } }
-      catch (e) { this.err[id] = e.message; }
+      catch (e) { if (r === this.range) this.err[id] = e.message; }
     }));
     this.busy = false; this.drawn = null; render();
   },
@@ -66,7 +66,7 @@ pages.strom = {
     const de = d => `${d.slice(8)}.${d.slice(5, 7)}.`;
     return head('Strom', '', `<label class="price"><span>Strompreis</span><input id="price" type="number" step="0.01" min="0" inputmode="decimal"><span>€/kWh</span></label>`) + nav + (errs.length ? `<p class="note warn">Zählerdaten nicht abrufbar: ${esc(errs.join('; '))}</p>` : '') + tiles +
       sec('Verlauf', `<div class="bar-row"><span class="seg" role="group" aria-label="Zeitraum">${RANGES.map(([k, l]) => `<button type="button" data-act="range" data-r="${k}" aria-pressed="${Power.range === k}">${l}</button>`).join('')}</span>${legend}</div>
-        <div class="chart" id="chart" data-keep="chart" tabindex="0" role="img" aria-label="Leistungsverlauf"><canvas id="cv"></canvas><div class="tip" id="tip" hidden></div></div>
+        <div class="chart" id="chart" data-keep="chart" tabindex="0" role="group" aria-label="Leistungsverlauf, Werte mit den Pfeiltasten links und rechts"><canvas id="cv"></canvas><div class="tip" id="tip" hidden></div></div><p class="vh" aria-live="polite" id="tipsay" data-keep="tipsay"></p>
         <p class="s">${st ? `Minimum ${nf(st.min)} W, Mittel ${nf(st.avg)} W, Maximum ${nf(st.max)} W, ${nf(arr(x.points).length)} Messpunkte${x.step > 10 ? ` (${nf(x.step / 60)}-Minuten-Mittel)` : ''}` : one ? x ? 'Noch keine Messwerte in diesem Zeitraum.' : 'Lade …' : `Die Summe hat Lücken, wo ein Gerät keinen Wert geliefert hat.${silent.length ? ` Noch nie gemessen: ${esc(silent.join(', '))}.` : ''}`}</p>`) +
       sec('Verbrauch pro Tag', dl.length ? `<div class="days" aria-hidden="true">${dl.map(([d, k]) => `<div class="${d === tk ? 'today' : ''}" data-k="d-${esc(d)}" title="${esc(de(d))}: ${nf(k, 2)} kWh, ${euro(k)}"><span style="height:${(k / mx * 100).toFixed(1)}%"></span><em>${esc(de(d))}</em></div>`).join('')}</div><p class="s">${dl.length} ${dl.length === 1 ? 'Tag' : 'Tage'}: ${nf(dsum, 2)} kWh, ${euro(dsum)}</p><details class="more"><summary>Als Tabelle</summary>${table('', ['Tag', 'kWh', 'Kosten'], dl.slice().reverse().map(([d, k]) => `<tr>${td('Tag', esc(de(d)), 'main')}${td('kWh', nf(k, 2), 'n')}${td('Kosten', euro(k), 'n')}</tr>`), '')}</details>` : '<p class="empty">Der erste Tag läuft, Balken erscheinen ab jetzt täglich.</p>') +
       (one ? d1.dup ? `<p class="note">${esc(devName(d1))} versorgt ein Gerät, das selbst misst${d1.node ? ` (${esc(d1.node)})` : ''}, und zählt daher nicht zur Summe.</p>` : '' : sec('Pro Gerät', table('', ['Gerät', 'Aktuell', 'Heute', 'Gezählt', 'Kosten heute'], ms.map(d => `<tr>${td('Gerät', `<a href="#/strom/${encodeURIComponent(d.id)}"><b>${esc(devName(d))}</b></a>${d.dup ? ` <span class="muted">zählt nicht zur Summe, das Gerät dahinter misst selbst</span>` : ''}`, 'main')}${td('Aktuell', unit(live(d), 'W'), 'n')}${td('Heute', unit(num(D(d.id)?.kwhToday), 'kWh', 2), 'n')}${td('Gezählt', unit(num(D(d.id)?.kwhTotal), 'kWh', 1), 'n')}${td('Kosten heute', euro(num(D(d.id)?.kwhToday)), 'n')}</tr>`), '')));
@@ -77,7 +77,7 @@ pages.strom = {
       const c = $('chart'); if (!c) return; Power.drawn = null;
       const at = x => { Power.hover = x; Power.draw(); };
       c.onpointermove = e => at(e.clientX - c.getBoundingClientRect().left); c.onpointerleave = () => at(null); c.onblur = () => at(null);
-      c.onkeydown = e => { if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return; e.preventDefault(); const w = c.clientWidth; at(Math.max(50, Math.min(w - 12, (Power.hover ?? w - 12) + (e.key === 'ArrowLeft' ? -8 : 8)))); };
+      c.onkeydown = e => { if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return; e.preventDefault(); const w = c.clientWidth; at(Math.max(50, Math.min(w - 12, (Power.hover ?? w - 12) + (e.key === 'ArrowLeft' ? -8 : 8)))); $('tipsay').textContent = $('tip').hidden ? '' : [...$('tip').children].map(x => x.textContent.trim()).join(', '); };
     }
     Power.one = a[0] || null; if (Power.drawn !== Power.one + Power.range + Power.at) { Power.drawn = Power.one + Power.range + Power.at; Power.cur = Power.series(Power.one); } Power.draw();
   },

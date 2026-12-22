@@ -10,7 +10,17 @@ let rendering = false;
 function render() {
   if (rendering) { queueMicrotask(render); return; }
   rendering = true;
-  try { draw(); } finally { rendering = false; }
+  try { draw(); $('oops')?.remove(); }
+  catch (e) {   // unerwartete Daten dürfen die Abfragen nicht anhalten
+    console.error(e); if (!$('oops')) { const p = document.createElement('p'); p.id = 'oops'; p.className = 'note crit'; p.textContent = `Diese Seite lässt sich gerade nicht vollständig anzeigen (${e.message}). Die anderen Seiten gehen weiter.`; $('banner').after(p); }
+  } finally { rendering = false; }
+}
+// Verschwindet das Element mit dem Fokus (z. B. ein Knopf nach dem Auslösen), bleibt der Fokus in der Nähe statt am Seitenanfang.
+function keepFocus(update) {
+  const el = document.activeElement, up = []; if (el && $('page').contains(el)) for (let x = el.parentElement; x && x !== $('page'); x = x.parentElement) up.push(x);
+  update(); if (!up.length || document.activeElement === el && el.isConnected) return;
+  const box = up.find(x => x.isConnected && x !== $('page').firstElementChild && x.querySelector('.pend, a[href], button:not(:disabled), input, select'));
+  (box?.querySelector('.pend') || box?.querySelector('a[href], button:not(:disabled), input, select') || $('h1'))?.focus({ preventScroll: true });
 }
 function draw() {
   const r = route(), p = pages[r.name], key = p.key ? p.key(r.args) : [r.name, ...r.args].join('/'), first = !cur || cur.key !== key;
@@ -23,14 +33,16 @@ function draw() {
   document.body.classList.toggle('stale', !!down);
   patch($('conn'), down || failSince && !lastOk ? `${led('crit')}keine Verbindung` : lastOk ? `${led('ok')}<span class="live-t">aktuell</span>` : needLogin ? 'nicht angemeldet' : 'verbinde …');
   patch($('banner'), down ? `<p class="note crit">Keine Verbindung zum Dashboard-Server. Gezeigt wird der Stand von ${esc(fmtDT(new Date(lastOk)).slice(12))} Uhr, ein neuer Versuch läuft alle paar Sekunden.</p>` : failSince && !lastOk ? '<p class="note crit">Der Dashboard-Server antwortet nicht. Ein neuer Versuch läuft alle paar Sekunden.</p>' : '');
-  if (needLogin) { cur?.page.leave?.(); cur = null; patch($('page'), me?.mode === 'password' ? `<div data-k="r-login">${head('Anmeldung nötig')}${gate({ status: 'auth' })}</div>` : '<p class="empty">Der Zugriff wurde abgelehnt. Die Anmeldung läuft über den vorgeschalteten Proxy.</p>'); $('page')._h = null; return; }
+  if (needLogin) { cur?.page.leave?.(); cur = null; patch($('page'), me?.mode === 'password' ? `<div data-k="r-login">${head('Anmeldung nötig')}${gate({ status: 'auth' })}</div>` : `<p class="empty">${esc(needLogin)}</p>${me?.mode === 'proxy' ? '<p class="empty">Die Anmeldung läuft über den vorgeschalteten Proxy.</p>' : ''}`); $('page')._h = null; return; }
   if (!S) return;
+  const html = `<div data-k="r-${esc(key)}" class="${p.wide ? 'p-wide' : ''}">${p.render(r.args)}</div>`;
   if (first) { $('page')._h = null; $('page').textContent = ''; }
-  patch($('page'), `<div data-k="r-${esc(key)}" class="${p.wide ? 'p-wide' : ''}">${p.render(r.args)}</div>`);
+  keepFocus(() => patch($('page'), html));
   const moved = cur && first; cur = { key, page: p };
   document.title = (r.name === '' ? 'Homelab' : `${p.titleFor?.(r.args) || p.title} – Homelab`);
   p.after?.(first, r.args);
-  if (moved) { scrollTo(0, 0); $('h1')?.focus({ preventScroll: true }); }
+  if (first) scrollTo(0, num(history.state?.y) ?? 0);   // Zurück: an die alte Stelle
+  if (moved) $('h1')?.focus({ preventScroll: true });
 }
 
 let needLogin = false, timer = 0, inFlight = false, again = false;
@@ -41,10 +53,10 @@ async function poll() {
     clockSkew = num(s.now) != null ? s.now - Date.now() : 0; S = s; lastOk = Date.now(); failSince = 0; checkPending();
     needLogin = false;
   } catch (e) {   // 401: Lesen ist nur nach Anmeldung erlaubt
-    if (e.status === 401) { needLogin = true; S = null; failSince = 0; lastOk = 0; await loadMe(); } else failSince ||= Date.now();
+    if (e.status === 401) { needLogin = e.message; S = null; failSince = 0; lastOk = 0; await loadMe(); } else failSince ||= Date.now();
   }
-  inFlight = false; render();
-  if (!document.hidden) timer = setTimeout(poll, again ? 300 : 3000); again = false;
+  if (!me) await loadMe();
+  inFlight = false; clearTimeout(timer); if (!document.hidden) timer = setTimeout(poll, again ? 300 : 3000); again = false; render();
 }
 const pollNow = () => poll();
 document.addEventListener('visibilitychange', () => { if (document.hidden) clearTimeout(timer); else { loadMe().then(render); poll(); } });
@@ -56,8 +68,10 @@ const setMenu = on => { document.body.classList.toggle('menu-open', on); $('menu
 $('menu').onclick = () => setMenu(!document.body.classList.contains('menu-open'));
 $('nav').addEventListener('click', e => { if (e.target.closest('a')) setMenu(false); });
 $('skip').onclick = e => { e.preventDefault(); $('h1')?.focus(); };
-addEventListener('keydown', e => { if (e.key === 'Escape') setMenu(false); });
-addEventListener('hashchange', render);
+addEventListener('keydown', e => { if (e.key === 'Escape' && document.body.classList.contains('menu-open')) { setMenu(false); $('menu').focus(); } });
+history.scrollRestoration = 'manual'; let scrollT = 0;
+addEventListener('scroll', () => { clearTimeout(scrollT); const at = location.hash; scrollT = setTimeout(() => { if (at === location.hash) try { history.replaceState({ y: scrollY }, ''); } catch { /* zu oft (Safari) */ } }, 150); }, { passive: true });
+addEventListener('hashchange', () => { clearTimeout(scrollT); closeDialogs(); setMenu(false); render(); });
 const clock = () => { const d = new Date(); $('clock').textContent = d.toLocaleDateString('de-DE', { weekday: 'short', day: 'numeric', month: 'long' }) + ', ' + d.toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' }); };
 clock(); setInterval(clock, 5000); setInterval(loadMe, 60000);
 loadMe().then(() => { render(); poll(); });
