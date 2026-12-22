@@ -5,12 +5,13 @@ Runs on a Proxmox node (timer, every 5 min). Builds SQL and pipes it into the Po
 container on the cloud VM. Connections are grouped and upserted by name, so
 manual connections in other groups are never touched.
 """
-import json, subprocess, sys
+import json, os, subprocess, sys
 
-import os
 CLOUD = os.environ.get("GUAC_SSH", "user@192.168.1.22")  # VM mit dem Guacamole-Postgres
-KEY = open("/root/.ssh/guacamole_rsa").read()
+KEY_FILE = os.environ.get("GUAC_KEY", "/root/.ssh/guacamole_rsa")
 ADMIN = os.environ.get("GUAC_ADMIN", "admin")
+# VMs, die schon unter STATIC stehen und nicht doppelt auftauchen sollen
+SKIP_VMIDS = {int(x) for x in os.environ.get("GUAC_SKIP_VMIDS", "200,201").replace(",", " ").split()}
 
 STATIC = [  # (group, name, params)
     # Beispiele – an dein Netz anpassen
@@ -44,6 +45,7 @@ def q(s):
 
 
 def main():
+    with open(KEY_FILE) as f: KEY = f.read()
     nodes = {n["name"]: n.get("ip") for n in pvesh("/cluster/status") if n["type"] == "node"}
     conns = []  # (group, name, protocol, params)
     for g, name, p in STATIC:
@@ -58,8 +60,11 @@ def main():
             conns.append(("LXC containers", f"{name} (CT {vmid})", "ssh", {
                 **SSH_DEFAULTS, "hostname": nodes[node], "username": "root", "private-key": KEY,
                 "command": f"pct enter {vmid}", "enable-sftp": "false"}))
-        elif r["type"] == "qemu" and vmid not in (200, 201):  # selfhost/cloud are in "Servers"
-            cfg = pvesh(f"/nodes/{node}/qemu/{vmid}/config") if r.get("status") != "unknown" else {}
+        elif r["type"] == "qemu" and vmid not in SKIP_VMIDS:
+            if r.get("status") == "unknown": continue  # node is off: OS type unknown, keep the existing connection as it is
+            try: cfg = pvesh(f"/nodes/{node}/qemu/{vmid}/config")
+            except Exception as e:  # one unreadable VM must not stop the sync of all others
+                print(f"VM {vmid}: {e}", file=sys.stderr); continue
             ip = agent_ipv4(node, vmid) if r.get("status") == "running" else None
             if str(cfg.get("ostype", "")).startswith("win"):
                 p = {"port": "3389", "security": "any", "ignore-cert": "true", "resize-method": "display-update",
@@ -88,15 +93,14 @@ WHERE cg.connection_group_name={q(g)} AND cg.parent_id IS NULL ON CONFLICT DO NO
 SELECT {q(name)}, {grp}, {q(proto)} WHERE NOT EXISTS (SELECT 1 FROM guacamole_connection WHERE connection_name={q(name)} AND parent_id={grp});
 UPDATE guacamole_connection SET protocol={q(proto)} WHERE connection_id={cid};""")
         # only overwrite parameters we manage; keep a previously known hostname if the VM is off now
-        keys = list(params) + ([] if "hostname" in params else [])
-        sql.append(f"DELETE FROM guacamole_connection_parameter WHERE connection_id={cid} AND parameter_name IN ({','.join(q(k) for k in keys)});")
+        sql.append(f"DELETE FROM guacamole_connection_parameter WHERE connection_id={cid} AND parameter_name IN ({','.join(q(k) for k in params)});")
         for k, v in params.items():
             sql.append(f"INSERT INTO guacamole_connection_parameter (connection_id, parameter_name, parameter_value) VALUES ({cid}, {q(k)}, {q(v)});")
         sql.append(f"""INSERT INTO guacamole_connection_permission (entity_id, connection_id, permission)
 SELECT adm.entity_id, {cid}, 'READ' FROM adm ON CONFLICT DO NOTHING;""")
     sql.append("COMMIT;")
 
-    out = subprocess.run(["ssh", "-o", "BatchMode=yes", CLOUD,
+    out = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", CLOUD,
                           "sudo docker exec -i postgres psql -q -v ON_ERROR_STOP=1 -U postgres -d guacamole"],
                          input="\n".join(sql), text=True, capture_output=True, timeout=60)
     if out.returncode:

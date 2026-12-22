@@ -1,13 +1,32 @@
 [Unit]
-Description=Selfhost dashboard stats agent (read-only)
+Description=Selfhost dashboard stats agent
 After=network-online.target pve-cluster.service
 Wants=network-online.target
 
 [Service]
+# Optional: BIND=<LAN-IP>, PORT=9101
+EnvironmentFile=-/etc/default/selfhost-dash-agent
 ExecStart=/usr/bin/python3 /opt/selfhost-dash-agent/agent.py
 Restart=always
 RestartSec=5
 Nice=10
+MemoryMax=512M
+TasksMax=256
+
+# Läuft als root, weil pvesh (/etc/pve, ssh zu anderen Knoten) und smartctl das brauchen. Aktionen auf Gästen
+# startet der Agent per systemd-run AUSSERHALB dieser Einschränkungen (QEMU würde sie sonst erben).
+# Macht nach einem Proxmox-Update etwas Ärger: "systemctl edit selfhost-dash-agent" und die Zeile dort zurücksetzen.
+NoNewPrivileges=yes
+ProtectSystem=true
+ProtectHome=read-only
+PrivateTmp=yes
+ProtectControlGroups=yes
+ProtectKernelTunables=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 
 [Install]
 WantedBy=multi-user.target

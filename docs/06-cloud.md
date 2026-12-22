@@ -31,7 +31,7 @@ Die Datenbanken legt `postgres-init/10-create-dbs.sh` beim **ersten** Start auto
 ## Guacamole – `http://guacamole.local`
 - Remote-Desktop/SSH im Browser, **TOTP (2FA) erzwungen**
 - Erster Login: `guacadmin` / `guacadmin` → sofort eigenen Admin anlegen, `guacadmin` löschen
-- `host/agent/guac-sync.py` legt automatisch SSH-Verbindungen für alle Proxmox-Knoten, VMs und LXCs an (Timer alle 5 min auf einem Proxmox-Knoten)
+- `host/agent/guac-sync.py` legt automatisch SSH-Verbindungen für alle Proxmox-Knoten, VMs und LXCs an (Timer alle 5 min auf einem Proxmox-Knoten). Einrichten: `STATIC` im Skript anpassen, nach `/opt/selfhost-dash-agent/` kopieren, `GUAC_SSH=user@<cloud-vm>` und `GUAC_ADMIN=<guacamole-admin>` in `/etc/default/guac-sync` schreiben, SSH-Schlüssel `/root/.ssh/guacamole_rsa` anlegen, dann `host/agent/guac-sync.{service,timer}` nach `/etc/systemd/system/` und `systemctl enable --now guac-sync.timer`
 
 ## Speicher
 

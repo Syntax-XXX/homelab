@@ -31,19 +31,32 @@ labels:
 | `host/agent/agent.py` | jedem Proxmox-/Linux-Host | 9101 | CPU, RAM, Disks, SMART, NICs, Gäste, Gast-Aktionen |
 | `host/agent/docker-agent.py` | weiteren Docker-Hosts | 9102 | Container-Liste + Start/Stop (Allow-List) |
 
-Installation (als root):
+Installation des Stats-Agents (als root). Die Tokens stehen in `stacks/dashboard/dashboard.env`; per Editor eintragen, dann landen sie nicht in der Shell-History:
 
 ```bash
-mkdir -p /opt/selfhost-dash-agent /etc/selfhost-dash
-cp host/agent/agent.py /opt/selfhost-dash-agent/
-echo '<AGENT_TOKEN aus dashboard.env>'  > /etc/selfhost-dash/token
-echo '<ACTION_TOKEN aus dashboard.env>' > /etc/selfhost-dash/action_token
-chmod 600 /etc/selfhost-dash/*
+install -d -m 755 /opt/selfhost-dash-agent && install -d -m 700 /etc/selfhost-dash
+install -m 755 host/agent/agent.py /opt/selfhost-dash-agent/
+( umask 077; touch /etc/selfhost-dash/token /etc/selfhost-dash/action_token )
+nano /etc/selfhost-dash/token          # Wert von AGENT_TOKEN
+nano /etc/selfhost-dash/action_token   # Wert von ACTION_TOKEN (Datei löschen = keine Aktionen)
 cp host/agent/selfhost-dash-agent.service /etc/systemd/system/
-systemctl enable --now selfhost-dash-agent
+systemctl daemon-reload && systemctl enable --now selfhost-dash-agent
+journalctl -u selfhost-dash-agent -n 5   # zeigt Adresse und ob Aktionen an sind
 ```
 
-Die Agents sind **read-only + Token-geschützt**; Aktionen brauchen zusätzlich den Action-Token.
+- Auf Proxmox lauscht der Agent nur auf der IP von `vmbr0`, sonst auf allen Schnittstellen. Einschränken: `BIND=<LAN-IP>` in `/etc/default/selfhost-dash-agent`.
+- **Docker-Agent** auf weiteren Docker-Hosts: genauso, mit `docker-agent.py` und `docker-agent.service` (dort `BIND` setzen). Umgebungsvariablen der Container gibt er nicht heraus.
+- **Weitere Cluster-Knoten:** `deploy-peer.sh` nach `/opt/selfhost-dash-agent/` kopieren (`chmod 755`), dazu `selfhost-dash-deploy-peer.service` und `.timer`, dann `systemctl enable --now selfhost-dash-deploy-peer.timer`. Das Skript verteilt Agent, Unit und Tokens per SSH und holt die vorherige Version zurück, wenn der neue Agent nicht antwortet. Achtung: Es überschreibt die Unit auf den anderen Knoten; eigene Anpassungen gehören nach `/etc/default/selfhost-dash-agent` oder in `systemctl edit`.
+
+**Aktualisieren:** Datei(en) neu kopieren, `systemctl daemon-reload && systemctl restart selfhost-dash-agent`. Fehlen danach Werte (Speicher, SMART), zeigt `journalctl -u selfhost-dash-agent` bzw. `errors` in der Antwort von `/stats` den Grund.
+
+### Sicherheit der Agents
+
+- Lesen braucht den Token, Aktionen (Gast starten/stoppen, Wake-on-LAN) zusätzlich den Action-Token. Ohne `action_token` sind Aktionen aus, mit leerer Datei startet der Agent nicht.
+- Die Agents sprechen **HTTP ohne Verschlüsselung**: Wer im LAN mitlesen kann, sieht die Tokens. Deshalb per Firewall nur den Dashboard-Host zulassen, z. B. auf Proxmox unter *Datacenter → Firewall* oder mit nftables:
+  `nft add rule inet filter input tcp dport 9101 ip saddr != <dashboard-ip> drop`
+- Der Stats-Agent läuft als root (pvesh und smartctl brauchen das), die Unit schränkt ihn ein. Aktionen auf Gästen startet er als eigene systemd-Einheit, damit VMs die Einschränkungen nicht erben und einen Neustart des Agents überstehen.
+- Herunterfahren kann Minuten dauern: Nach 30 s antwortet der Agent mit „läuft noch“ (`pending`), die Aktion geht weiter. Ein späterer Fehler steht im Journal.
 
 ## TV-Kiosk (`host/kiosk`)
 

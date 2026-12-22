@@ -1,0 +1,11 @@
+[Unit]
+Description=Guacamole-Verbindungen mit dem Proxmox-Cluster abgleichen
+After=network-online.target pve-cluster.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# GUAC_SSH=user@<cloud-vm>, GUAC_ADMIN=…, GUAC_SKIP_VMIDS=200,201
+EnvironmentFile=/etc/default/guac-sync
+ExecStart=/usr/bin/python3 /opt/selfhost-dash-agent/guac-sync.py
+TimeoutStartSec=5min
