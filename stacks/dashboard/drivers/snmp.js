@@ -3,6 +3,7 @@ const { execFile } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { isIPv6 } = require('node:net');
 const { DeviceError } = require('../lib/net');
 
 const SYS = { descr: '.1.3.6.1.2.1.1.1.0', uptime: '.1.3.6.1.2.1.1.3.0', name: '.1.3.6.1.2.1.1.5.0' };
@@ -35,6 +36,8 @@ module.exports = {
   validate(c) {
     if (/^-|[\s/@,]/.test(c.host)) throw Object.assign(new Error('Ungültige Adresse'), { status: 400 });
     for (const k of ['community', 'authPass', 'privPass']) if (/[\r\n]/.test(c[k] || '')) throw Object.assign(new Error('Ungültige Zeichen im Passwort'), { status: 400 });
+    if (c.version === '3' && c.privPass && !c.authPass) throw Object.assign(new Error('SNMP v3: Verschlüsselung geht nur zusammen mit einem Passwort'), { status: 400 });
+    if (c.version === '3') for (const k of ['authPass', 'privPass']) if (c[k] && c[k].length < 8) throw Object.assign(new Error('SNMP v3: Passwort und Schlüssel brauchen mindestens 8 Zeichen'), { status: 400 });
     if (c.version === '3' && !c.user) throw Object.assign(new Error('SNMP v3 braucht einen Benutzer'), { status: 400 });
   },
   create(cfg) {
@@ -47,15 +50,18 @@ module.exports = {
       if (cfg.privPass) conf.push(`defPrivType ${cfg.privProto || 'AES'}`, `defPrivPassphrase ${quote(cfg.privPass)}`);
     } else conf.push(`defCommunity ${quote(cfg.community || 'public')}`);
     fs.writeFileSync(path.join(dir, 'snmp.conf'), conf.join('\n') + '\n', { mode: 0o600 });
-    const target = `udp:${cfg.host}:${cfg.port || 161}`;
+    const v6 = cfg.host.replace(/^\[|\]$/g, ''), target = isIPv6(v6) ? `udp6:[${v6}]:${cfg.port || 161}` : `udp:${cfg.host}:${cfg.port || 161}`;
     const run = (tool, oids) => new Promise((resolve, reject) => execFile(tool, ['-m', '', '-On', '-Oq', '-Oe', '-Ot', '-t', '3', '-r', '1', ...(tool === 'snmpbulkwalk' ? ['-Cr20'] : []), target, ...oids],
       { env: { PATH: process.env.PATH, HOME: dir, SNMPCONFPATH: dir, SNMP_PERSISTENT_DIR: dir }, timeout: 40000, maxBuffer: 16 << 20 }, (e, out, se) => {
         if (!e) return resolve(parse(String(out)));
         const m = String(se).trim().split('\n').pop() || '';
         if (e.code === 'ENOENT') return reject(new DeviceError('net-snmp ist nicht installiert'));
-        if (/authentication failure|unknown user|decryption/i.test(m)) return reject(new DeviceError('SNMP-Anmeldung fehlgeschlagen', 'auth'));
+        if (/authentication failure|unknown user|decryption|unsupported security level|authorizationerror/i.test(se)) return reject(new DeviceError('SNMP-Anmeldung fehlgeschlagen', 'auth'));
         if (/noSuchName/i.test(se) || /noSuchName/i.test(out)) return resolve(parse(String(out)));
-        reject(new DeviceError(/timeout|no response/i.test(m) ? 'Keine SNMP-Antwort (Adresse, Community oder Freigabe prüfen)' : `SNMP: ${m || e.message}`));
+        const some = tool !== 'snmpget' && parse(String(out));          // e.g. "OID not increasing" at the end of a table
+        if (some && Object.keys(some).length) return resolve(some);
+        const dead = e.killed || /timeout|no response/i.test(m);
+        reject(new DeviceError(dead ? 'Keine SNMP-Antwort (Adresse, Community oder Freigabe prüfen)' : `SNMP: ${m || `Fehler ${e.code}`}`, undefined, { dead }));
       }));
     const walk = oid => run(cfg.version === '1' ? 'snmpwalk' : 'snmpbulkwalk', [oid]);
     let prev = null, isUps = null;
@@ -63,18 +69,21 @@ module.exports = {
       interval: 30,
       async poll() {
         const s = await run('snmpget', Object.values(SYS)), up = num(s[SYS.uptime]);
+        if (prev && up !== null && up < prev.up) prev = null;          // restarted: counters begin at 0
         if (!Object.keys(s).length) throw new DeviceError('Gerät liefert keine SNMP-Systemdaten');
-        const t = {}; for (const oid of Object.values(IF)) { try { Object.assign(t, await walk(oid)); } catch (e) { if (e.kind === 'auth') throw e; } }
+        const t = {}; let dead = 0;         // some devices stay silent for a table they do not have; twice in a row means it is gone
+        for (const oid of Object.values(IF)) { try { Object.assign(t, await walk(oid)); dead = 0; } catch (e) { if (e.kind === 'auth' || (e.dead && ++dead > 1)) throw e; } }
         const now = Date.now() / 1000, C = Object.fromEntries(Object.entries(IF).map(([k, o]) => [k, column(t, o)]));
         const ports = Object.keys(C.type).filter(i => ['6', '71', '117'].includes(C.type[i])).sort((a, b) => a - b).map(i => {
           const big = C.in64[i] !== undefined, k = big ? ['in64', 'out64', 64] : ['in32', 'out32', 32], dt = prev ? now - prev.t : 0;
           return { name: C.name[i] || C.descr[i] || `Port ${i}`, up: C.oper[i] === '1', speed: num(C.speed[i]) || null, rx: rate(C[k[0]][i], prev?.C[k[0]][i], dt, k[2]), tx: rate(C[k[1]][i], prev?.C[k[1]][i], dt, k[2]) };
         });
-        prev = { t: now, C };
+        prev = { t: now, up, C };
         const sensors = []; let watts = null;
         if (isUps !== false) {
-          const u = await walk('.1.3.6.1.2.1.33.1').catch(() => ({})); isUps = Object.keys(u).length > 0;
-          if (isUps) {
+          const u = await walk('.1.3.6.1.2.1.33.1').catch(() => null), found = !!u && Object.keys(u).length > 0;
+          if (u && !isUps) isUps = found;                 // no answer: ask again next time
+          if (found) {
             const first = o => Object.values(column(u, o))[0], st = u[UPS.status];
             sensors.push({ kind: 'other', name: 'Akku', value: num(u[UPS.battery]), unit: '%', status: { 2: 'ok', 3: 'warn', 4: 'crit' }[st] || 'unknown' }, { kind: 'other', name: 'Restlaufzeit', value: num(u[UPS.minutes]), unit: 'min', status: 'ok' }, { kind: 'other', name: 'Auslastung', value: num(first(UPS.load)), unit: '%', status: 'ok' });
             watts = Object.values(column(u, UPS.watts)).map(num).filter(x => x !== null).reduce((a, b) => (a ?? 0) + b, null);

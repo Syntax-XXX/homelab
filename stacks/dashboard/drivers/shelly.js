@@ -1,5 +1,7 @@
 // Shelly plugs and relays, all generations.
 const { DeviceError, request, basic, digest } = require('../lib/net');
+const { isIPv6 } = require('node:net');
+const HOST = /^(\[[\da-f:.]+\]|[\w.-]+)(:\d{1,5})?$/i;
 module.exports = {
   id: 'shelly', name: 'Shelly', kind: 'plug', desc: 'Schaltsteckdosen und Relais (Gen1 bis Gen4), mit Strommessung',
   fields: [
@@ -8,8 +10,9 @@ module.exports = {
     { key: 'user', label: 'Benutzer', type: 'text', default: 'admin' },
     { key: 'password', label: 'Passwort', type: 'password', help: 'Nur wenn am Gerät gesetzt' },
   ],
+  validate(c) { if (!HOST.test(c.host) && !isIPv6(c.host)) throw Object.assign(new Error('Ungültige Adresse (nur IP oder Name, ohne http://)'), { status: 400 }); },
   create(cfg) {
-    const base = `http://${cfg.host}`, ch = +cfg.channel || 0;
+    const base = `http://${isIPv6(cfg.host) ? `[${cfg.host}]` : cfg.host}`, ch = +cfg.channel || 0;
     async function get(p) {
       let r = await request(base + p, { timeout: 8000 });
       if (r.status === 401 && cfg.password) {
@@ -18,7 +21,8 @@ module.exports = {
       }
       if (r.status === 401) throw new DeviceError('Anmeldung an der Shelly fehlgeschlagen', 'auth');
       if (r.status !== 200) throw new DeviceError(`Shelly antwortet mit HTTP ${r.status}`);
-      try { return JSON.parse(r.body); } catch { throw new DeviceError('Das ist keine Shelly'); }
+      let j; try { j = JSON.parse(r.body); } catch {} if (!j || typeof j !== 'object') throw new DeviceError('Das ist keine Shelly');
+      return j;
     }
     let info = null;
     return {

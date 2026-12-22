@@ -1,5 +1,6 @@
 // PCs and servers without a management controller: switch on by Wake-on-LAN, state by TCP check.
 const dgram = require('node:dgram');
+const { isIPv4 } = require('node:net');
 const { DeviceError, tcpOpen } = require('../lib/net');
 const MAC = /^[0-9a-f]{2}([:-]?[0-9a-f]{2}){5}$/i;
 const packet = mac => { const m = Buffer.from(mac.replace(/[:-]/g, ''), 'hex'); return Buffer.concat([Buffer.alloc(6, 0xff), ...Array(16).fill(m)]); };
@@ -12,7 +13,10 @@ module.exports = {
     { key: 'host', label: 'Prüf-Adresse', type: 'text', help: 'IP des Rechners, um „an“ zu erkennen' },
     { key: 'port', label: 'Prüf-Port', type: 'number', default: 22, help: 'z. B. 22 (SSH), 3389 (RDP), 8006 (Proxmox)' },
   ],
-  validate(c) { if (!MAC.test(c.mac)) throw Object.assign(new Error('Ungültige MAC-Adresse'), { status: 400 }); },
+  validate(c) {
+    if (!MAC.test(c.mac)) throw Object.assign(new Error('Ungültige MAC-Adresse'), { status: 400 });
+    if (c.broadcast && !isIPv4(c.broadcast)) throw Object.assign(new Error('Broadcast-Adresse: IPv4-Adresse erwartet, z. B. 192.168.1.255'), { status: 400 });
+  },
   create(cfg, ctx) {
     return {
       interval: 20,
