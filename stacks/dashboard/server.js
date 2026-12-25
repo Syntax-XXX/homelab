@@ -1,494 +1,257 @@
-// Selfhost dashboard backend
-// - discovers Proxmox nodes from the cluster and polls their stats agents
-// - aggregates containers from several Docker hosts (local socket + remote docker-agents)
-// - builds the service list automatically (labels > overrides.json > published ports)
-// - streams container logs (Dozzle-style) over Server-Sent Events
-// - hosts the Telegram bot (telegram.js)
+// Selfhost dashboard + management backend. This file only wires the modules together and serves HTTP:
+//   lib/proxmox, lib/docker, lib/kuma   collectors          lib/devices + drivers/*   hardware (iLO, IPMI, Redfish, plugs, SNMP, NAS ...)
+//   lib/services                        service list        lib/power, lib/schedule   power meter, schedules
+//   lib/auth                            login               telegram.js               bot
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
 
-const PORT = +process.env.PORT || 3000;
-const AGENT_TOKEN = process.env.AGENT_TOKEN;
-const ACTION_TOKEN = process.env.ACTION_TOKEN;
-const AGENT_PORT = 9101;
-// Seed node(s); the rest are discovered from /cluster/status. "pve2=http://192.168.1.11:9101"
-const SEED_AGENTS = (process.env.AGENTS || '').split(',').filter(Boolean).map(s => { const [name, url] = s.split('='); return { name, url }; });
-// "selfhost=local@192.168.1.21,cloud=http://192.168.1.22:9102@192.168.1.22"
-const DOCKER_HOSTS = (process.env.DOCKER_HOSTS || 'selfhost=local@127.0.0.1').split(',').filter(Boolean).map(s => {
-  const [name, rest] = s.split('='); const [target, ip] = rest.split('@');
-  return { name, local: target === 'local', url: target === 'local' ? null : target, ip };
-});
-const KUMA_URL = process.env.KUMA_URL || 'http://host.docker.internal:3001';
-const DOZZLE_URL = process.env.DOZZLE_URL || 'http://dozzle.local';
+const env = process.env;
+const PORT = env.PORT ? +env.PORT : 3000;
+const list = s => (s || '').split(',').map(x => x.trim()).filter(Boolean);
+const DATA = env.DATA_DIR || path.join(__dirname, 'data');
+const store = require('./lib/store')(DATA);
+const { DeviceError } = require('./lib/net');
+const auth = require('./lib/auth')(env);
 const readJson = f => JSON.parse(fs.readFileSync(path.join(__dirname, f), 'utf8'));
-const overrides = readJson('overrides.json');
-const bookmarks = readJson('bookmarks.json');
+const overrides = readJson('overrides.json'), bookmarks = readJson('bookmarks.json');
+const DOZZLE_URL = env.DOZZLE_URL ?? 'http://dozzle.local';
+const PUBLIC_READ = env.PUBLIC_READ !== '0';
+const protect = { guests: list(env.PROTECT_GUESTS).map(Number), containers: list(env.PROTECT_CONTAINERS) };
 
-const state = { nodes: {}, containers: [], kuma: {}, uptime: {}, bmc: null, nas: null, events: [], errors: {}, updated: {}, hosts: {}, hostSnapshot: {} };
+const state = { nodes: Object.create(null), containers: [], kuma: {}, uptime: {}, events: [], errors: {}, updated: {}, hosts: {}, hostSnapshot: {} };
 
-// ---------- HTTP helpers
+// ---------- HTTP helpers for agents, Docker and Kuma
+const MAX_ANSWER = 64 << 20;
 function request(opts, body) {
   return new Promise((resolve, reject) => {
     const req = http.request({ timeout: 10000, ...opts }, res => {
-      const chunks = [];
-      res.on('data', c => chunks.push(c));
+      const chunks = []; let size = 0;
+      res.on('data', c => { if ((size += c.length) > MAX_ANSWER) req.destroy(new Error(`${opts.host || 'docker'}${opts.path}: Antwort zu groß`)); else chunks.push(c); });
+      res.on('error', reject);
       res.on('end', () => {
         const buf = Buffer.concat(chunks);
-        if (res.statusCode >= 400) return reject(Object.assign(new Error(`${opts.path} -> HTTP ${res.statusCode} ${buf.toString().slice(0, 200)}`), { status: res.statusCode }));
+        // "upstream", not "status": a 401 from an agent must not look like a logout to the browser
+        if (res.statusCode >= 400) return reject(Object.assign(new Error(`${opts.path} -> HTTP ${res.statusCode} ${buf.toString().slice(0, 400)}`), { upstream: res.statusCode }));
         resolve(buf);
       });
     });
     req.on('timeout', () => req.destroy(new Error(`${opts.host || 'docker'}${opts.path} timed out`)));
+    // "timeout" only sees silence; an answer that trickles in forever would stop its collector for good
+    const all = setTimeout(() => req.destroy(new Error(`${opts.host || 'docker'}${opts.path} timed out`)), 2 * (opts.timeout || 10000) + 10000);
+    req.on('close', () => clearTimeout(all));
     req.on('error', reject);
     req.end(body);
   });
 }
 const urlOpts = (url, extra = {}) => { const u = new URL(url); return { host: u.hostname, port: u.port, path: u.pathname + u.search, ...extra }; };
-const getUrl = (url, headers = {}, timeout) => request(urlOpts(url, { headers, timeout }));
-
-// ---------- Docker (local socket or remote docker-agent with the same API paths)
-function dockerOpts(host, method, p) {
-  if (host.local) return { socketPath: '/var/run/docker.sock', path: p, method };
-  const headers = { Authorization: 'Bearer ' + AGENT_TOKEN };
-  if (method === 'POST') headers['X-Action-Token'] = ACTION_TOKEN;
-  return urlOpts(host.url + p, { method, headers });
-}
-const docker = (host, p, raw, method = 'GET') => request({ ...dockerOpts(host, method, p), timeout: 30000 }).then(b => raw ? b : (b.length ? JSON.parse(b) : null));
-const hostByName = n => DOCKER_HOSTS.find(h => h.name === n);
-
+const getUrl = (url, headers = {}, timeout) => request(urlOpts(url, { headers, ...(timeout ? { timeout } : {}) }));
 function every(name, ms, fn, delay = 0) {
   const run = async () => {
     try { await fn(); state.errors[name] = null; state.updated[name] = Date.now(); }
-    catch (e) { state.errors[name] = e.message; console.error(name, e.message); }
+    catch (e) { if (state.errors[name] !== e.message) console.error(name, e.message); state.errors[name] = e.message; }
     setTimeout(run, ms);
   };
   setTimeout(run, delay);
 }
 
-// ---------- log parsing
-const ERR = /\b(error|err|fatal|exception|crit(ical)?|panic)\b|\[(error|err|ftl|fatal)\]/i;
-const WARN = /\b(warn|warning|wrn)\b|\[(warn|wrn)\]/i;
-const DEBUG = /\b(debug|dbg|trace|trc)\b|\[(debug|dbg|trace)\]/i;
-const NOISE = /No available indexers|0 errors|error_?count=0/i;
-const levelOf = msg => ERR.test(msg) ? 'error' : WARN.test(msg) ? 'warn' : DEBUG.test(msg) ? 'debug' : 'info';
-const stripAnsi = s => s.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
-function parseLine(line) {
-  const sp = line.indexOf(' ');
-  const ts = Date.parse(line.slice(0, sp));
-  const msg = stripAnsi(line.slice(sp + 1)).replace(/\r$/, '');
-  return { ts: isNaN(ts) ? Date.now() : ts, msg, level: levelOf(msg) };
-}
-function lineSplitter(tty, onLine) {
-  let buf = Buffer.alloc(0); const partial = { 1: '', 2: '' };
-  const text = (s, stream) => { const parts = (partial[stream] + s).split('\n'); partial[stream] = parts.pop(); for (const l of parts) if (l) onLine(l, stream); };
-  return chunk => {
-    if (tty) return text(chunk.toString('utf8'), 1);
-    buf = buf.length ? Buffer.concat([buf, chunk]) : chunk;
-    while (buf.length >= 8) {
-      const len = buf.readUInt32BE(4);
-      if (buf.length < 8 + len) break;
-      text(buf.subarray(8, 8 + len).toString('utf8'), buf[0] === 2 ? 2 : 1);
-      buf = buf.subarray(8 + len);
-    }
-  };
-}
-const ttyCache = {};
-async function isTty(host, id) {
-  const k = host.name + id;
-  if (!(k in ttyCache)) ttyCache[k] = !!(await docker(host, `/containers/${id}/json`)).Config.Tty;
-  return ttyCache[k];
-}
-async function tailLogs(c, lines = 30) {
-  const host = hostByName(c.host);
-  const raw = await docker(host, `/containers/${c.id}/logs?stdout=1&stderr=1&timestamps=1&tail=${lines}`, true);
-  const out = []; lineSplitter(await isTty(host, c.id), l => out.push(parseLine(l)))(raw);
-  return out;
-}
+// ---------- collectors
+// one typo in dashboard.env must not take the whole dashboard down
+const usable = (key, name, url) => { const ok = !!name && URL.canParse(url) && /^http:/.test(url); if (!ok) console.error(`${key}: Eintrag „${name || url}“ ignoriert – erwartet wird name=http://adresse:port`); return ok; };
+const shared = { state, every, request, urlOpts, getUrl, store, agentToken: env.AGENT_TOKEN, actionToken: env.ACTION_TOKEN };
+const pve = require('./lib/proxmox')({ ...shared, agentPort: 9101, protect: protect.guests,
+  seeds: list(env.AGENTS).map(s => { const [name, ...url] = s.split('='); return { name, url: url.join('=').replace(/\/+$/, '') }; }).filter(s => usable('AGENTS', s.name, s.url)) });
+const docker = require('./lib/docker')({ ...shared, protect: protect.containers,
+  hosts: list(env.DOCKER_HOSTS || 'selfhost=local@127.0.0.1').map(s => { const [name, rest = ''] = s.split('='), [target, ip] = rest.split('@'), local = target === 'local'; return { name, local, url: local ? null : target.replace(/\/+$/, ''), ip }; }).filter(h => h.local ? h.name : usable('DOCKER_HOSTS', h.name, h.url)) });
+if (env.KUMA_URL !== '') require('./lib/kuma')({ ...shared, url: env.KUMA_URL || 'http://host.docker.internal:3001' });
+const buildServices = require('./lib/services')({ state, overrides });
 
-// ---------- Proxmox nodes: seed + auto-discovery via /cluster/status
-function ensureNode(name, url) {
-  if (state.nodes[name]) { if (url && state.nodes[name].url !== url) state.nodes[name].url = url; return; }
-  const n = state.nodes[name] = { name, url, online: false, live: null, slow: null, history: [], error: null, lastSeen: null };
-  let histAt = 0;
-  const loop = async () => {
-    try {
-      const s = JSON.parse(await getUrl(n.url + '/stats', { Authorization: 'Bearer ' + AGENT_TOKEN }, 4000));
-      n.live = s.live; n.slow = s.slow; n.online = true; n.error = null; n.lastSeen = Date.now();
-      if (Date.now() - histAt > 10000) {
-        const h = JSON.parse(await getUrl(n.url + '/history', { Authorization: 'Bearer ' + AGENT_TOKEN }, 4000));
-        const step = Math.max(1, Math.ceil(h.length / 180));
-        n.history = h.filter((_, i) => i % step === 0 || i === h.length - 1);
-        histAt = Date.now();
-      }
-      // discover other cluster members from this node's view
-      for (const m of (s.slow?.quorum || []).filter(x => x.type === 'node' && x.ip)) ensureNode(m.name, `http://${m.ip}:${AGENT_PORT}`);
-    } catch (e) { n.online = false; n.error = e.message; }
-    setTimeout(loop, n.online ? 2000 : 15000);
-  };
-  loop();
-}
-SEED_AGENTS.forEach(a => ensureNode(a.name, a.url));
-// last known node data survives dashboard restarts (so an offline node still shows its storage/guests)
-const NODE_CACHE = path.join(__dirname, 'data', 'nodes.json');
-try {
-  for (const c of Object.values(JSON.parse(fs.readFileSync(NODE_CACHE, 'utf8')))) {
-    ensureNode(c.name, c.url);
-    const n = state.nodes[c.name];
-    if (!n.slow) Object.assign(n, { slow: c.slow, live: n.live || c.live, history: n.history.length ? n.history : (c.history || []), lastSeen: n.lastSeen || c.lastSeen });
-  }
-} catch { /* first start */ }
-every('nodeCache', 60000, async () => {
-  const out = {};
-  for (const n of Object.values(state.nodes)) if (n.slow) out[n.name] = { name: n.name, url: n.url, slow: n.slow, live: n.live, lastSeen: n.lastSeen, history: n.history.slice(-60) };
-  fs.mkdirSync(path.dirname(NODE_CACHE), { recursive: true });
-  fs.writeFileSync(NODE_CACHE + '.tmp', JSON.stringify(out)); fs.renameSync(NODE_CACHE + '.tmp', NODE_CACHE);
-}, 20000);
-// nodes removed from the cluster disappear from the dashboard
-every('nodePrune', 60000, async () => {
-  const p = primaryNode(); const members = (p?.slow?.quorum || []).filter(x => x.type === 'node').map(x => x.name);
-  if (members.length) for (const k of Object.keys(state.nodes)) if (!members.includes(k)) delete state.nodes[k];
-}, 30000);
-const primaryNode = () => Object.values(state.nodes).find(n => n.online && n.slow) || null;
-const guests = () => primaryNode()?.slow?.guests || [];
-
-async function guestAction(vmid, op) {
-  const g = guests().find(x => x.vmid === +vmid);
-  if (!g) throw new Error(`guest ${vmid} not found`);
-  const node = state.nodes[g.node]?.online ? state.nodes[g.node] : primaryNode();
-  if (!node) throw new Error('no Proxmox node reachable');
-  const body = JSON.stringify({ vmid: g.vmid, type: g.type, op, node: g.node });
-  const res = JSON.parse(await request(urlOpts(node.url + '/guest', { method: 'POST', timeout: 70000, headers: {
-    Authorization: 'Bearer ' + AGENT_TOKEN, 'X-Action-Token': ACTION_TOKEN, 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) } }), body));
-  if (!res.ok) throw new Error(res.error);
-  return { guest: g, task: res.task };
-}
-
-// ---------- Docker containers across all hosts
-const statsCache = {}, statsHist = {}, logCache = {};
-every('docker', 5000, async () => {
-  const all = [];
-  await Promise.all(DOCKER_HOSTS.map(async host => {
-    try {
-      const list = await docker(host, '/containers/json?all=1');
-      state.hosts[host.name] = { online: true, error: null, ip: host.ip, lastSeen: Date.now() };
-      // last known container names per host, so the TV can show "no connection" when the host goes away
-      state.hostSnapshot[host.name] = list.map(c => ({ name: c.Names[0].replace(/^\//, ''), image: c.Image })).sort((a, b) => a.name.localeCompare(b.name));
-      for (const c of list) {
-        const name = c.Names[0].replace(/^\//, '');
-        const key = `${host.name}/${name}`;
-        const health = /\((healthy|unhealthy|health: starting)\)/.exec(c.Status)?.[1] || null;
-        const ports = [...new Set((c.Ports || []).filter(p => p.PublicPort && p.Type === 'tcp').map(p => p.PublicPort))].sort((a, b) => a - b);
-        const labels = Object.fromEntries(Object.entries(c.Labels || {}).filter(([k]) => k.startsWith('dashboard.') || k === 'com.docker.compose.project'));
-        all.push({ key, host: host.name, hostIp: host.ip, id: c.Id.slice(0, 12), name, image: c.Image, state: c.State, status: c.Status, health,
-          created: c.Created, ports, labels, stats: statsCache[key] || null, hist: statsHist[key] || [], logs: logCache[key] || null });
-      }
-    } catch (e) { state.hosts[host.name] = { online: false, error: e.message, ip: host.ip, lastSeen: state.hosts[host.name]?.lastSeen || null }; }
-  }));
-  state.containers = all.sort((a, b) => a.host.localeCompare(b.host) || a.name.localeCompare(b.name));
-  const errs = Object.entries(state.hosts).filter(([, h]) => !h.online).map(([k, h]) => `${k}: ${h.error}`);
-  if (errs.length) throw new Error('docker host unreachable – ' + errs.join('; '));
-});
-every('dockerStats', 10000, async () => {
-  await Promise.all(state.containers.filter(c => c.state === 'running').map(async c => {
-    try {
-      const s = await docker(hostByName(c.host), `/containers/${c.id}/stats?stream=false`);
-      const cpuDelta = s.cpu_stats.cpu_usage.total_usage - s.precpu_stats.cpu_usage.total_usage;
-      const sysDelta = s.cpu_stats.system_cpu_usage - s.precpu_stats.system_cpu_usage;
-      const cpus = s.cpu_stats.online_cpus || 1;
-      const mem = s.memory_stats.usage - (s.memory_stats.stats?.inactive_file ?? s.memory_stats.stats?.cache ?? 0);
-      const v = { cpu: sysDelta > 0 ? (cpuDelta / sysDelta) * cpus : 0, mem, memLimit: s.memory_stats.limit };
-      statsCache[c.key] = v;
-      const h = statsHist[c.key] ??= [];
-      h.push({ t: Math.floor(Date.now() / 1000), cpu: +v.cpu.toFixed(4), mem: v.mem }); if (h.length > 90) h.shift();
-    } catch { /* stopped meanwhile */ }
-  }));
-  // forget stats of containers that no longer exist
-  const keys = new Set(state.containers.map(c => c.key));
-  for (const k of Object.keys(statsCache)) if (!keys.has(k)) { delete statsCache[k]; delete statsHist[k]; delete logCache[k]; }
-}, 3000);
-every('logs', 60000, async () => {
-  const since = Math.floor(Date.now() / 1000) - 3600;
-  const events = [];
-  for (const c of state.containers) {
-    const host = hostByName(c.host);
-    try {
-      const raw = await docker(host, `/containers/${c.id}/logs?stdout=1&stderr=1&timestamps=1&since=${since}&tail=3000`, true);
-      let errors = 0, warnings = 0;
-      lineSplitter(await isTty(host, c.id), line => {
-        const e = parseLine(line);
-        if (e.level !== 'error' && e.level !== 'warn') return;
-        e.level === 'error' ? errors++ : warnings++;
-        events.push({ ts: e.ts, container: c.name, host: c.host, key: c.key, id: c.id, level: e.level, msg: e.msg.slice(0, 240), noise: NOISE.test(e.msg) });
-      })(raw);
-      logCache[c.key] = { errors, warnings };
-    } catch { logCache[c.key] = null; }
-  }
-  const seen = new Set();
-  state.events = events.sort((a, b) => b.ts - a.ts).filter(e => {
-    const k = e.key + e.msg.replace(/\d+/g, '#'); if (seen.has(k)) return false; seen.add(k); return true;
-  }).slice(0, 60);
-}, 8000);
-
-async function containerAction(key, op) {
-  if (!['start', 'stop', 'restart'].includes(op)) throw new Error('invalid op');
-  const c = state.containers.find(x => x.key === key);
-  if (!c) throw new Error(`container ${key} not found`);
-  await docker(hostByName(c.host), `/containers/${c.id}/${op}${op === 'start' ? '' : '?t=20'}`, true, 'POST');
-  return c;
-}
-
-// ---------- Uptime Kuma
-every('kuma', 15000, async () => {
-  const text = (await getUrl(KUMA_URL + '/metrics')).toString();
-  const kuma = {};
-  for (const line of text.split('\n')) {
-    const m = /^(monitor_status|monitor_response_time)\{([^}]*)\}\s+([\d.eE+-]+)/.exec(line);
-    if (!m) continue;
-    const name = /monitor_name="([^"]*)"/.exec(m[2])?.[1]; if (!name) continue;
-    kuma[name] ??= {};
-    if (m[1] === 'monitor_status') kuma[name].status = +m[3]; else kuma[name].ms = +m[3];
-  }
-  state.kuma = kuma;
+// ---------- hardware: devices from the web UI (data/devices.json) and, as before, from dashboard.env
+const slug = s => s.toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 32) || 'server';
+const envDevices = [];
+if (env.BMC_HOST) envDevices.push({ id: slug(env.BMC_NODE || 'pve'), name: env.BMC_NODE || 'pve', node: env.BMC_NODE || 'pve', driver: 'ipmi', mgmtUrl: `http://${env.BMC_HOST}/`, config: { host: env.BMC_HOST, port: 623, user: env.BMC_USER || 'admin', password: env.BMC_PASS || '', iface: 'lanplus', level: 'ADMINISTRATOR', cipher: '', bmcName: env.BMC_NAME || 'iRMC', wattSensor: '' } });
+if (env.NAS_URL) envDevices.push(env.NAS_KEY
+  ? { id: 'nas', name: env.NAS_NAME || 'NAS', driver: 'rackpanel', config: { url: env.NAS_URL, key: env.NAS_KEY } }
+  : { id: 'nas', name: env.NAS_NAME || 'NAS', driver: 'synology', config: { url: env.NAS_URL, user: env.NAS_USER || 'admin', password: env.NAS_PASS || '' } });
+const power = require('./lib/power')({ store, legacyId: env.BMC_HOST ? slug(env.BMC_NODE || 'pve') : null });
+const devices = require('./lib/devices')({ store, envDevices, ctx: { agentPost: pve.agentPost },
+  driverDirs: [path.join(__dirname, 'drivers'), env.CUSTOM_DRIVERS || path.join(__dirname, 'drivers-custom')],
+  onSample: (dev, s) => { const p = n => s.sensors?.find(x => x.name === `PSU${n} Power`)?.value; power.sample(dev.id, s.watts, { on: s.power !== 'off', ...(p(1) != null ? { p1: p(1), p2: p(2) ?? null } : {}) }); } });
+// counters every minute, the big history every 10 minutes; a failure shows up in the UI (state.errors)
+let saves = 0; every('Stromdaten speichern', 60e3, async () => power.save(++saves % 10 === 0), 60e3);
+every('Datenordner', 300e3, async () => {
+  const e = store.check(); if (e) throw new Error(`Nichts wird gespeichert: ${e}. Auf dem Host im Ordner stacks/dashboard ausführen: sudo mkdir -p data && sudo chown -R ${process.getuid?.() ?? 1000} data`);
 });
 
-// 24h uptime + recent heartbeats from the internal Kuma status page "tv" (kept in sync by tv-statuspage.py)
-every('kumaUptime', 60000, async () => {
-  const [page, hb] = await Promise.all([getUrl(KUMA_URL + '/api/status-page/tv'), getUrl(KUMA_URL + '/api/status-page/heartbeat/tv')]).then(r => r.map(b => JSON.parse(b)));
-  const uptime = {};
-  for (const g of page.publicGroupList || []) for (const m of g.monitorList || []) {
-    const beats = hb.heartbeatList?.[m.id] || [];
-    uptime[m.name] = { u24: hb.uptimeList?.[`${m.id}_24`] ?? null, beats: beats.slice(-48).map(b => b.status), ping: beats.at(-1)?.ping ?? null };
-  }
-  state.uptime = uptime;
-}, 4000);
+function hardware() {
+  const all = devices.list(), servers = all.filter(d => d.kind === 'server');
+  // Proxmox nodes without any controller still belong into the server list
+  for (const n of Object.keys(state.nodes)) if (!servers.some(s => s.node === n)) servers.push({ id: all.some(d => d.id === n) ? `node-${n}` : n, kind: 'server', name: n, node: n, driver: null, driverName: null, mgmtUrl: null, model: null, bmcName: null, online: false, error: null, updated: null, power: state.nodes[n].online ? 'on' : null, watts: null, caps: [], powerOps: [], sensors: [] });
+  servers.sort((a, b) => (a.node || a.name).localeCompare(b.node || b.name));
+  return { servers, storages: all.filter(d => d.kind === 'nas'), things: all.filter(d => d.kind !== 'server' && d.kind !== 'nas') };
+}
+// a smart plug in front of a server that already measures itself must not be counted twice
+function meters() { const all = devices.list().filter(d => d.watts != null || power.known(d.id)), own = new Set(all.filter(d => d.kind === 'server').map(d => d.node).filter(Boolean)); return all.map(d => ({ id: d.id, name: d.name, inTotal: d.kind === 'server' || !own.has(d.node) })); }
 
-// ---------- Server management controller (Fujitsu iRMC / any IPMI BMC) – read every 20 s, power only on explicit request
-const { execFile } = require('node:child_process');
-const BMC = process.env.BMC_HOST ? { host: process.env.BMC_HOST, user: process.env.BMC_USER || 'admin', pass: process.env.BMC_PASS || '', node: process.env.BMC_NODE || 'pve', name: process.env.BMC_NAME || 'iRMC' } : null;
-// password goes through the environment (-E), never on the command line
-const ipmi = (args, timeout = 40000) => new Promise((resolve, reject) => execFile('ipmitool', ['-I', 'lanplus', '-H', BMC.host, '-U', BMC.user, '-E', ...args],
-  { env: { ...process.env, IPMI_PASSWORD: BMC.pass }, timeout, maxBuffer: 1 << 20 },
-  (e, out, err) => e ? reject(new Error((String(err || '').split('\n').filter(l => l && !/HPM\.x/.test(l)).pop() || e.message).trim())) : resolve(String(out))));
-if (BMC) {
-  state.bmc = { node: BMC.node, host: BMC.host, name: BMC.name, online: false, power: null, sensors: [], updated: null, error: null };
-  every('bmc', 20000, async () => {
-    try {
-      const [pw, sdr] = await Promise.all([ipmi(['chassis', 'power', 'status']), ipmi(['sdr', 'elist', 'full'])]);
-      const sensors = [];
-      for (const line of sdr.split('\n')) {
-        const f = line.split('|').map(x => x.trim()); if (f.length < 5) continue;
-        const m = /^(-?[\d.]+)\s*(.*)$/.exec(f[4]);
-        sensors.push({ name: f[0], status: f[2], value: m ? +m[1] : null, unit: m ? m[2].replace('degrees C', '°C').replace('Volts', 'V').replace('Watts', 'W').replace('percent', '%') : null });
-      }
-      Object.assign(state.bmc, { online: true, power: /is on/i.test(pw) ? 'on' : /is off/i.test(pw) ? 'off' : 'unknown', sensors, updated: Date.now(), error: null });
-    } catch (e) { Object.assign(state.bmc, { online: false, error: e.message }); throw e; }
-  }, 2000);
+// ---------- audit log
+const AUDIT = 'audit.jsonl'; let audits = store.lines(AUDIT).length;
+function audit(who, action, target, error = null) {
+  const line = s => String(s).replace(/[\0-\x1f\x7f]/g, ' ');   // no faked lines in the log
+  const e = { ts: Date.now(), user: who.user, ip: who.ip || null, action: line(action), target: line(target).slice(0, 200), ok: !error, ...(error ? { error: line(error).slice(0, 300) } : {}) };
+  console.log(`audit: ${e.user} ${action} ${e.target} ${e.ok ? 'ok' : 'FEHLER ' + e.error}`);
+  try { store.append(AUDIT, JSON.stringify(e)); if (++audits > 6000) { const l = store.lines(AUDIT).slice(-5000); store.replace(AUDIT, l); audits = l.length; } } catch (x) { console.error('audit', x.message); }
 }
-// ---------- power meter: reads the PSU watts every 10 s, integrates kWh, keeps history on disk
-const POWER_FILE = path.join(__dirname, 'data', 'power.json');
-const power = { raw: [], agg: [], kwhTotal: 0, days: {}, since: Date.now(), last: null };
-try { Object.assign(power, JSON.parse(fs.readFileSync(POWER_FILE, 'utf8'))); } catch { /* first start */ }
-const dayKey = t => new Date(t).toLocaleDateString('sv-SE', { timeZone: 'Europe/Berlin' });
-let aggBucket = null;
-if (BMC) {
-  every('power', 10000, async () => {
-    const out = await ipmi(['sdr', 'get', 'Total Power', 'PSU1 Power', 'PSU2 Power'], 9000);
-    const v = {}; let cur = null;
-    for (const line of out.split('\n')) {
-      let m = /Sensor ID\s*:\s*(.+?)\s*\(/.exec(line); if (m) cur = m[1];
-      m = /Sensor Reading\s*:\s*([\d.]+)/.exec(line); if (m && cur) v[cur] = +m[1];
-    }
-    if (v['Total Power'] == null) throw new Error('kein Total-Power-Wert');
-    const t = Date.now(), s = { t, w: v['Total Power'], p1: v['PSU1 Power'] ?? null, p2: v['PSU2 Power'] ?? null, on: state.bmc?.power === 'on' };
-    const prev = power.last;
-    if (prev && t - prev.t < 120000) {           // integrate only across short gaps (trapezoid)
-      const kwh = (prev.w + s.w) / 2 * (t - prev.t) / 3600e6;
-      power.kwhTotal += kwh; const d = dayKey(t); power.days[d] = (power.days[d] || 0) + kwh;
-    }
-    power.last = s; power.raw.push(s);
-    const cut = t - 48 * 3600e3; while (power.raw.length && power.raw[0].t < cut) power.raw.shift();
-    // 5-minute averages for long ranges (kept 1 year)
-    const b = Math.floor(t / 300000) * 300000;
-    if (!aggBucket || aggBucket.t !== b) {
-      if (aggBucket) power.agg.push({ t: aggBucket.t, w: +(aggBucket.sum / aggBucket.n).toFixed(1), min: aggBucket.min, max: aggBucket.max });
-      aggBucket = { t: b, sum: 0, n: 0, min: Infinity, max: -Infinity };
-      const c2 = t - 366 * 86400e3; while (power.agg.length && power.agg[0].t < c2) power.agg.shift();
-    }
-    aggBucket.sum += s.w; aggBucket.n++; aggBucket.min = Math.min(aggBucket.min, s.w); aggBucket.max = Math.max(aggBucket.max, s.w);
-    if (state.bmc) state.bmc.watts = s.w;
-  }, 3000);
-  every('powerSave', 60000, async () => {
-    fs.mkdirSync(path.dirname(POWER_FILE), { recursive: true });
-    fs.writeFileSync(POWER_FILE + '.tmp', JSON.stringify(power)); fs.renameSync(POWER_FILE + '.tmp', POWER_FILE);
-  }, 60000);
-}
-function powerApi(range) {
-  const R = { '15m': 900, '1h': 3600, '6h': 21600, '24h': 86400, '48h': 172800, '7d': 604800, '30d': 2592000, '1y': 31536000 };
-  const sec = R[range] || 3600, from = Date.now() - sec * 1000;
-  const pts = sec <= 172800 ? power.raw.filter(p => p.t >= from) : power.agg.filter(p => p.t >= from);
-  const ws = pts.map(p => p.w);
-  const today = dayKey(Date.now());
-  const days = Object.entries(power.days).sort().slice(-31).map(([d, k]) => ({ d, kwh: +k.toFixed(3) }));
-  return { range, step: sec <= 172800 ? 10 : 300, points: pts, last: power.last, kwhTotal: power.kwhTotal, kwhToday: power.days[today] || 0, since: power.since, days,
-    stats: ws.length ? { min: Math.min(...ws), max: Math.max(...ws), avg: ws.reduce((a, b) => a + b, 0) / ws.length } : null, power: state.bmc?.power, now: Date.now() };
-}
-// ---------- Synology NAS via DSM Web API (read-only, every 60 s)
-const NAS = process.env.NAS_URL ? { url: process.env.NAS_URL.replace(/\/$/, ''), user: process.env.NAS_USER || 'admin', pass: process.env.NAS_PASS || '', name: process.env.NAS_NAME || 'NAS' } : null;
-let nasSid = null;
-async function dsm(api, version, method, extra = {}, retry = true) {
-  const body = new URLSearchParams({ api, version: String(version), method, ...extra, ...(nasSid ? { _sid: nasSid } : {}) }).toString();
-  const r = await fetch(NAS.url + '/webapi/' + (api === 'SYNO.API.Auth' ? 'auth.cgi' : 'entry.cgi'), { method: 'POST', body, headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, signal: AbortSignal.timeout(25000) });
-  const j = await r.json();
-  if (!j.success) {
-    const code = j.error?.code;
-    if (retry && [105, 106, 107, 119].includes(code) && api !== 'SYNO.API.Auth') { nasSid = null; await nasLogin(); return dsm(api, version, method, extra, false); }
-    throw new Error(`DSM ${api} Fehler ${code}`);
-  }
-  return j.data;
-}
-async function nasLogin() {
-  const d = await dsm('SYNO.API.Auth', 3, 'login', { account: NAS.user, passwd: NAS.pass, session: 'Dashboard', format: 'sid' }, false);
-  nasSid = d.sid;
-}
-if (NAS) {
-  let slowAt = 0;
-  every('nas', 60000, async () => {
-    try {
-      if (!nasSid) await nasLogin();
-      const u = await dsm('SYNO.Core.System.Utilization', 1, 'get');
-      const n = state.nas || {};
-      if (!n.slowAt || Date.now() - slowAt > 10 * 60000) {   // hardware/storage info changes rarely
-        const [info, st] = await Promise.all([dsm('SYNO.Core.System', 1, 'info'), dsm('SYNO.Storage.CGI.Storage', 1, 'load_info')]);
-        let upd = null; try { const x = await dsm('SYNO.Core.Upgrade.Server', 1, 'check'); upd = x.available ? x.version : null; } catch {}
-        slowAt = Date.now();
-        Object.assign(n, {
-          model: info.model, dsm: info.firmware_ver, cpu: `${info.cpu_vendor || ''} ${info.cpu_series || ''}`.trim(), ramMB: +info.ram_size || null,
-          temp: +info.sys_temp || null, uptime: info.up_time, update: upd, slowAt,
-          volumes: (st.volumes || []).map(v => ({ id: v.id, status: v.status, fs: v.fs_type, raid: v.raidType, used: +v.size.used, total: +v.size.total })),
-          disks: (st.disks || []).map(dk => ({ id: dk.id, model: dk.model, vendor: dk.vendor, size: +dk.size_total || 0, status: dk.status, smart: dk.smart_status, temp: +dk.temp > 0 ? +dk.temp : null })),
-        });
-      }
-      const m = u.memory || {};
-      Object.assign(n, { name: NAS.name, online: true, error: null, updated: Date.now(),
-        cpuPct: (u.cpu?.user_load || 0) + (u.cpu?.system_load || 0) + (u.cpu?.other_load || 0),
-        mem: { total: (m.total_real || 0) * 1024, avail: (m.avail_real || 0) * 1024, cached: (m.cached || 0) * 1024, usedPct: m.real_usage },
-        net: (u.network || []).filter(x => x.device !== 'total').map(x => ({ dev: x.device, rx: x.rx, tx: x.tx })),
-        disk: (u.disk?.total) ? { read: u.disk.total.read_byte, write: u.disk.total.write_byte, util: u.disk.total.utilization } : null });
-      state.nas = n;
-    } catch (e) { state.nas = { ...(state.nas || {}), name: NAS.name, online: false, error: e.message }; nasSid = null; throw e; }
-  }, 5000);
-}
-const BMC_OPS = { on: 'on', soft: 'soft', off: 'off', reset: 'reset', cycle: 'cycle' };
-async function bmcAction(op) {
-  if (!BMC) throw new Error('kein iRMC konfiguriert');
-  if (!BMC_OPS[op]) throw new Error('ungültige Aktion');
-  const out = await ipmi(['chassis', 'power', BMC_OPS[op]], 30000);
-  console.log(`bmc: power ${op} -> ${out.trim()}`);
-  setTimeout(() => ipmi(['chassis', 'power', 'status']).then(pw => { if (state.bmc) state.bmc.power = /is on/i.test(pw) ? 'on' : 'off'; }).catch(() => {}), 4000);
-  return out.trim();
-}
+async function audited(who, action, target, fn) { try { const r = await fn(); audit(who, action, target); return r; } catch (e) { audit(who, action, target, e.message); throw e; } }
 
-// ---------- automatic service list
-const title = s => s.replace(/[-_]+/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
-function buildServices() {
-  const out = [];
-  const usedKuma = new Set();
-  // Proxmox nodes
-  for (const n of Object.values(state.nodes)) {
-    const ip = new URL(n.url).hostname;
-    out.push({ group: 'Infrastructure', name: `Proxmox ${n.name}`, url: `https://${ip}:8006`, pveNode: n.name, desc: `Hypervisor · ${ip}`, icon: 'proxmox' });
-  }
-  // containers
-  for (const c of state.containers) {
-    const o = { ...(overrides.containers?.[c.key] || overrides.containers?.[c.name] || {}) };
-    const L = c.labels;
-    if (L['dashboard.hide'] === 'true' || (o.hide && L['dashboard.hide'] !== 'false')) continue;
-    const url = L['dashboard.url'] || o.url || (c.ports.length && c.hostIp ? `http://${c.hostIp}:${c.ports[0]}` : null);
-    if (!url) continue; // internal containers only appear in the container list
-    const kuma = L['dashboard.kuma'] || o.kuma || [c.name, c.name + '-web'].find(k => state.kuma[k]);
-    if (kuma) usedKuma.add(kuma);
-    out.push({ group: L['dashboard.group'] || o.group || title(L['com.docker.compose.project'] || c.host),
-      name: L['dashboard.name'] || o.name || title(c.name), url, icon: L['dashboard.icon'] || o.icon || c.name,
-      desc: L['dashboard.description'] || o.desc || `${c.host} · ${c.image.split('/').pop().split(':')[0]}`, container: c.key, kuma, auto: !o.name && !L['dashboard.name'] });
-  }
-  // static links (e.g. TV mode)
-  for (const l of overrides.links || []) out.push(l);
-  // Kuma monitors that belong to nothing above
-  for (const name of Object.keys(state.kuma)) {
-    if (usedKuma.has(name) || state.containers.some(c => c.name === name)) continue;
-    out.push({ group: 'Monitors', name: title(name), url: null, icon: name, desc: 'Uptime Kuma monitor', kuma: name });
-  }
-  const order = overrides.groupOrder || [];
-  const gi = g => { const i = order.indexOf(g); return i < 0 ? 999 : i; };
-  return out.sort((a, b) => gi(a.group) - gi(b.group) || a.group.localeCompare(b.group));
-}
-
-// ---------- Live log stream (SSE)
-async function streamLogs(req, res, key, tail) {
-  const c = state.containers.find(x => x.key === key);
-  if (!c) { res.writeHead(404); res.end('unknown container'); return; }
-  const host = hostByName(c.host);
-  const tty = await isTty(host, c.id);
-  res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
-  res.write('retry: 3000\n\n');
-  const dreq = http.request({ ...dockerOpts(host, 'GET', `/containers/${c.id}/logs?stdout=1&stderr=1&timestamps=1&follow=1&tail=${tail}`) }, dres => {
-    const split = lineSplitter(tty, (line, stream) => {
-      const e = parseLine(line);
-      res.write(`data: ${JSON.stringify({ ts: e.ts, level: e.level, msg: e.msg.slice(0, 4000), stderr: stream === 2 })}\n\n`);
-    });
-    dres.on('data', split);
-    dres.on('end', () => { res.write('event: end\ndata: {}\n\n'); res.end(); });
-  });
-  dreq.on('error', e => { res.write(`event: error\ndata: ${JSON.stringify({ msg: e.message })}\n\n`); res.end(); });
-  dreq.end();
-  const ping = setInterval(() => res.write(': ping\n\n'), 20000);
-  req.on('close', () => { clearInterval(ping); dreq.destroy(); });
-}
+const schedule = require('./lib/schedule')({ store, exists: id => !!devices.get(id),
+  run: s => audited({ user: 'Zeitplan' }, `power ${s.op}`, s.server, () => devices.power(s.server, s.op)) });
+setInterval(() => { try { schedule.tick(); } catch (e) { console.error('Zeitpläne', e.message); } }, 10e3);
 
 // ---------- Telegram bot
-if (process.env.TELEGRAM_TOKEN) {
-  require('./telegram.js')({ state, guests, primaryNode, buildServices, guestAction, containerAction, tailLogs, bmcAction,
-    token: process.env.TELEGRAM_TOKEN, chatIds: (process.env.TELEGRAM_CHAT_IDS || '').split(',').filter(Boolean).map(Number),
-    protect: { guests: (process.env.PROTECT_GUESTS || '').split(',').filter(Boolean).map(Number), containers: (process.env.PROTECT_CONTAINERS || '').split(',').filter(Boolean) } });
+let bot = null;
+if (env.TELEGRAM_TOKEN) {
+  const by = chat => ({ user: `Telegram ${chat}` });
+  bot = require('./telegram.js')({ state, guests: pve.guests, primaryNode: pve.primaryNode, buildServices, tailLogs: docker.tailLogs, protect, servers: () => devices.list().filter(d => d.kind === 'server'),
+    guestAction: (id, op, chat) => audited(by(chat), `guest ${op}`, id, () => pve.guestAction(id, op)),
+    containerAction: (key, op, chat) => audited(by(chat), `container ${op}`, key, () => docker.containerAction(key, op)),
+    devicePower: (id, op, chat) => audited(by(chat), `power ${op}`, id, () => devices.power(id, op)),
+    token: env.TELEGRAM_TOKEN, chatIds: list(env.TELEGRAM_CHAT_IDS).map(Number) });
 }
 
 // ---------- HTTP
-const STATIC = { '/': ['index.html', 'text/html'], '/tv': ['tv.html', 'text/html'], '/strom': ['power.html', 'text/html'], '/common.js': ['common.js', 'text/javascript'] };
-http.createServer((req, res) => {
-  const u = new URL(req.url, 'http://x');
-  if (u.pathname === '/healthz') { res.end('ok'); return; }
-  if (u.pathname === '/api/state') {
-    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-    res.end(JSON.stringify({ ...state, services: buildServices(), bookmarks, dozzleUrl: DOZZLE_URL, now: Date.now() }));
-    return;
+const fail = (status, msg) => Object.assign(new Error(msg), { status });
+const STATIC = { '/': 'index.html', '/tv': 'tv.html' };
+const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.woff2': 'font/woff2' };
+const SAFE = { 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'X-Frame-Options': 'SAMEORIGIN' };
+const CSP = inline => `default-src 'self'; script-src 'self'${inline ? " 'unsafe-inline'" : ''}; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'self'`;
+function json(res, code, obj) { res.writeHead(code, { ...SAFE, 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(obj)); }
+function readBody(req) {
+  // X-Dash + JSON cannot be sent cross-site without a CORS preflight, which this server never allows
+  if (req.headers['x-dash'] !== '1' || !/^application\/json\b/i.test(req.headers['content-type'] || '')) throw fail(403, 'Anfrage abgelehnt (Header X-Dash fehlt)');
+  return new Promise((resolve, reject) => {
+    const chunks = []; let n = 0;
+    req.on('data', c => { n += c.length; if (n > 100e3) { req.pause(); reject(fail(413, 'Anfrage zu groß')); } else chunks.push(c); });
+    req.on('error', reject);
+    req.on('end', () => { try { const j = JSON.parse(Buffer.concat(chunks).toString() || '{}'); if (!j || typeof j !== 'object' || Array.isArray(j)) throw 0; resolve(j); } catch { reject(fail(400, 'Kein gültiges JSON')); } });
+  });
+}
+const confirmed = (b, want) => { if (String(b.confirm ?? '') !== String(want)) throw fail(400, 'Bestätigung fehlt oder stimmt nicht'); };
+const OP_TEXT = op => (typeof op === 'string' ? op.slice(0, 20) : '?');
+
+async function route(req, res, u) {
+  const p = u.pathname, m = req.method, me = auth.who(req);
+  const who = { user: me?.user, ip: auth.clientIp(req) };
+  if (p === '/api/me' && m === 'GET') return json(res, 200, { authed: !!me, user: me?.user || null, mode: me?.mode || auth.mode });
+  if (p === '/api/login' && m === 'POST') {
+    const b = await readBody(req);
+    try { auth.login(req, res, b.password); } catch (e) { if (e.attempt) audit({ user: '–', ip: who.ip }, 'login', 'Dashboard', e.message); throw e; }   // blocked attempts are not logged, they would push out everything else
+    audit({ user: 'admin', ip: who.ip }, 'login', 'Dashboard'); return json(res, 200, { ok: true });
   }
-  if (u.pathname === '/api/power') {
-    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-    res.end(JSON.stringify(powerApi(u.searchParams.get('range')))); return;
+  if (p === '/api/logout' && m === 'POST') { await readBody(req); auth.logout(req, res); return json(res, 200, { ok: true }); }
+  if (m === 'GET' && (p === '/api/state' || p === '/api/power')) {
+    if (!PUBLIC_READ && !me) throw fail(401, 'Bitte anmelden');
+    if (!me && !auth.knownHost(req)) throw fail(401, 'Unter diesem Namen nur nach Anmeldung sichtbar. Ohne Anmeldung: den Namen in dashboard.env bei ALLOWED_HOSTS eintragen');
+    if (p === '/api/state') { const h = hardware(); return json(res, 200, { ...state, ...h, nas: h.storages[0] || null, protect, services: buildServices(), bookmarks, dozzleUrl: DOZZLE_URL, now: Date.now() }); }
+    const servers = meters(), id = u.searchParams.get('server') || servers[0]?.id;
+    if (!id || !servers.some(s => s.id === id)) return json(res, 200, { server: null, servers, range: '1h', step: 0, points: [], last: null, kwhToday: 0, kwhTotal: 0, since: null, days: [], stats: null, power: null, now: Date.now() });
+    return json(res, 200, { ...power.api(id, u.searchParams.get('range')), servers, power: devices.get(id)?.power ?? null, now: Date.now() });
   }
-  if (u.pathname === '/api/bmc' && req.method === 'POST') {
-    // power control from the homepage; the page asks twice and sends the node name as confirmation
-    let body = ''; req.on('data', c => { body += c; if (body.length > 1000) req.destroy(); });
-    req.on('end', async () => {
-      try {
-        const { op, confirm } = JSON.parse(body || '{}');
-        if (!BMC || confirm !== BMC.node) throw new Error('Bestätigung fehlt');
-        const out = await bmcAction(op);
-        res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ ok: true, out }));
-      } catch (e) { res.writeHead(400, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ ok: false, error: e.message })); }
-    });
-    return;
+
+  // everything below needs a login
+  if (!me) throw fail(401, auth.mode === 'off' ? 'Verwaltung ist aus: ADMIN_PASSWORD in dashboard.env setzen' : 'Bitte anmelden');
+  if (m === 'GET') {
+    if (p === '/api/logs') {
+      const key = u.searchParams.get('c') || '', t = parseInt(u.searchParams.get('tail') ?? '300', 10);
+      if (!/^[\w.-]+\/[\w.-]+$/.test(key)) throw fail(400, 'Ungültiger Container');
+      return docker.streamLogs(req, res, key, Math.min(2000, Math.max(0, Number.isNaN(t) ? 300 : t)), { allowed: () => !!auth.who(req) });
+    }
+    if (p === '/api/audit') return json(res, 200, { ok: true, entries: store.lines(AUDIT).slice(-500).reverse().flatMap(l => { try { return [JSON.parse(l)]; } catch { return []; } }) });
+    if (p === '/api/schedules') return json(res, 200, { ok: true, schedules: schedule.list() });
+    if (p === '/api/drivers') return json(res, 200, { ok: true, drivers: devices.drivers() });
+    if (p === '/api/devices') return json(res, 200, { ok: true, devices: devices.configs() });
+    const g = /^\/api\/devices\/([a-z0-9-]{1,32})\/(boot|media|log)$/.exec(p);
+    if (g) {
+      const [, id, what] = g;
+      if (what === 'boot') return json(res, 200, { ok: true, ...await devices.call(id, 'boot', 'bootGet') });
+      if (what === 'media') return json(res, 200, { ok: true, ...await devices.call(id, 'media', 'mediaGet') });
+      return json(res, 200, { ok: true, entries: (await devices.call(id, 'logs', 'log', u.searchParams.get('which') || '')).slice(0, 1000) });
+    }
+    throw fail(404, 'Nicht gefunden');
   }
-  if (u.pathname === '/api/logs') {
-    const key = u.searchParams.get('c') || '';
-    const tail = Math.min(2000, Math.max(0, parseInt(u.searchParams.get('tail') || '300', 10) || 300));
-    if (!/^[\w.-]+\/[\w.-]+$/.test(key)) { res.writeHead(400); res.end('bad container'); return; }
-    streamLogs(req, res, key, tail).catch(e => { try { res.writeHead(500); res.end(e.message); } catch {} });
-    return;
+  if (m === 'PUT' && p === '/api/schedules') { const b = await readBody(req); return json(res, 200, { ok: true, schedules: await audited(who, 'schedules', 'Zeitpläne', async () => schedule.replace(b.schedules)) }); }
+  if (m !== 'POST') throw fail(405, 'Methode nicht erlaubt');
+  const b = await readBody(req);
+  if (p === '/api/containers') { await audited(who, `container ${OP_TEXT(b.op)}`, b.key, () => docker.containerAction(b.key, b.op)); return json(res, 200, { ok: true }); }
+  if (p === '/api/devices') return json(res, 200, { ok: true, id: await audited(who, 'device save', b.id, async () => devices.put(b)) });
+  if (p === '/api/devices/test') return json(res, 200, { ok: true, ...await devices.test(b) });
+  let g = /^\/api\/guests\/(\d{3,9})$/.exec(p);
+  if (g) { if (b.op === 'stop') confirmed(b, g[1]); const r = await audited(who, `guest ${OP_TEXT(b.op)}`, g[1], () => pve.guestAction(g[1], b.op)); return json(res, 200, { ok: true, task: r.task, pending: r.pending }); }
+  g = /^\/api\/devices\/([a-z0-9-]{1,32})\/(power|uid|boot|media|reset|delete|trust)$/.exec(p);
+  if (!g) throw fail(404, 'Nicht gefunden');
+  const [, id, what] = g, act = (name, fn) => audited(who, name, id, fn).then(() => json(res, 200, { ok: true }));
+  switch (what) {
+    case 'power': confirmed(b, id); return act(`power ${OP_TEXT(b.op)}`, () => devices.power(id, b.op));
+    case 'uid': return act(`uid ${b.on === true ? 'on' : 'off'}`, () => devices.call(id, 'uid', 'uid', b.on === true));
+    case 'boot': return act(`boot ${OP_TEXT(b.device)}`, () => devices.call(id, 'boot', 'bootSet', String(b.device || '')));
+    case 'reset': confirmed(b, id); return act('bmc reset', () => devices.call(id, 'reset', 'reset'));
+    case 'delete': confirmed(b, id); return act('device delete', async () => { devices.remove(id); schedule.forget(id); });
+    case 'trust': return act('trust certificate', async () => devices.trust(id, b.fingerprint));
+    case 'media':
+      if (b.op === 'eject') return act('media eject', () => devices.call(id, 'media', 'mediaEject'));
+      if (b.op !== 'insert') throw fail(400, 'Ungültige Aktion');
+      if (typeof b.url !== 'string' || b.url.length > 500 || !/^https?:\/\/[^\s"<>]+$/i.test(b.url)) throw fail(400, 'ISO-Adresse muss mit http:// oder https:// beginnen');
+      return act('media insert', () => devices.call(id, 'media', 'mediaInsert', b.url, b.bootOnce === true));
   }
-  const f = STATIC[u.pathname];
-  if (!f) { res.writeHead(404); res.end('not found'); return; }
-  res.writeHead(200, { 'Content-Type': f[1] + '; charset=utf-8', 'Cache-Control': 'no-cache' });
-  fs.createReadStream(path.join(__dirname, 'public', f[0])).pipe(res);
-}).listen(PORT, () => console.log(`dashboard on :${PORT} · nodes: ${Object.keys(state.nodes).join(', ')} · docker: ${DOCKER_HOSTS.map(h => h.name).join(', ')}`));
+}
+
+function serveFile(res, name) {
+  const file = path.join(__dirname, 'public', name);
+  fs.readFile(file, (e, buf) => {
+    if (e) { res.writeHead(404, SAFE); return res.end('not found'); }
+    const ext = path.extname(name);
+    res.writeHead(200, { ...SAFE, 'Content-Type': `${TYPES[ext] || 'application/octet-stream'}${ext === '.woff2' ? '' : '; charset=utf-8'}`, 'Cache-Control': 'no-cache', ...(ext === '.html' ? { 'Content-Security-Policy': CSP(name === 'tv.html') } : {}) });
+    res.end(buf);
+  });
+}
+let active = 0;   // requests in work, for a clean stop
+const server = http.createServer((req, res) => {
+  let u; try { u = new URL(req.url, 'http://x'); } catch { res.writeHead(400); return res.end(); }
+  const p = u.pathname;
+  if (p === '/healthz') return res.end('ok');
+  if (p.startsWith('/api/')) {
+    const counts = p !== '/api/logs'; if (counts) active++;   // log streams never end by themselves
+    return route(req, res, u).catch(e => {
+      if (res.headersSent || res.destroyed) return res.end();
+      const status = e?.status >= 400 && e.status < 600 ? e.status : e instanceof DeviceError ? 502 : 500;
+      if (status === 500) console.error(req.method, p, e?.stack || e);
+      if (status === 413) res.setHeader('Connection', 'close');
+      json(res, status, { ok: false, error: status === 500 && !auth.who(req) ? 'Interner Fehler, siehe Protokoll des Containers' : e?.message || String(e) });
+    }).finally(() => { if (counts) active--; });
+  }
+  if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405, SAFE); return res.end(); }
+  if (p === '/strom') { res.writeHead(302, { Location: '/#/strom' }); return res.end(); }
+  const name = STATIC[p] || (/^\/[\w-]+\.(js|css|svg|woff2)$/.test(p) ? p.slice(1) : null);
+  if (!name) { res.writeHead(404, SAFE); return res.end('not found'); }
+  serveFile(res, name);
+});
+server.on('error', e => { console.error(`HTTP-Server: ${e.message}`); process.exit(1); });
+server.listen(PORT, () => {
+  console.log(`dashboard on :${server.address().port} · Anmeldung: ${auth.mode} · Geräte: ${devices.list().map(d => d.id).join(', ') || 'keine'}`);
+  if (auth.mode === 'off') console.warn('ADMIN_PASSWORD ist nicht gesetzt – das Dashboard ist nur lesbar');
+});
+
+// ---------- end of the process
+let stopping = false;
+async function stop() {
+  if (stopping) return; stopping = true;
+  bot?.stop(); docker.closeStreams(); server.close(); server.closeIdleConnections();
+  // a power command that is on its way may finish; Docker kills after 10 s
+  for (const end = Date.now() + 7000; Date.now() < end && (devices.busy() || active > 0);) await new Promise(r => setTimeout(r, 50));
+  devices.stopAll();
+  try { power.save(); } catch (e) { console.error('Stromdaten', e.message); }
+  setTimeout(() => process.exit(0), 200);   // let drivers send their logout
+}
+for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, stop);
+// A forgotten promise in a (custom) driver is no reason to stop; after a real exception the state is unknown, so restart.
+process.on('unhandledRejection', e => console.error('Unbehandelter Fehler:', e?.stack || e));
+process.on('uncaughtException', e => { console.error('Absturz:', e?.stack || e); try { power.save(); } catch {} process.exit(1); });

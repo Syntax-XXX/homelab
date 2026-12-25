@@ -7,9 +7,9 @@
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%23090d14'/><path d='M7 20h4l3-8 4 12 3-6h4' stroke='%2334d399' stroke-width='2.5' fill='none' stroke-linecap='round' stroke-linejoin='round'/></svg>">
 <style>
 :root {
-  --bg: #070a10; --panel: #0e131c; --panel-2: #131a26; --line: #1c2533; --text: #e8edf5; --muted: #8592a8; --faint: #4f5b70;
+  --bg: #070a10; --panel: #0e131c; --panel-2: #131a26; --line: #1c2533; --text: #e8edf5; --muted: #9aa6ba; --faint: #7f8ca2;
   --cpu: #60a5fa; --mem: #a78bfa; --disk: #fbbf24; --rx: #34d399; --tx: #38bdf8; --nas: #f472b6;
-  --ok: #34d399; --warn: #fbbf24; --bad: #f87171; --info: #60a5fa; --off: #64748b;
+  --ok: #34d399; --warn: #fbbf24; --bad: #f87171; --info: #60a5fa; --off: #8794aa;
   font-family: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   font-feature-settings: "tnum" 1;
   /* scale everything from the viewport: ~20px on 1920x1080 */
@@ -91,7 +91,7 @@ header { display: flex; align-items: center; gap: 1.4rem; }
 .offbar .big { font-size: 1.6rem; font-weight: 800; color: var(--bad); letter-spacing: .12em; }
 .offbar .s { color: var(--muted); font-size: .95rem; }
 .hw { display: flex; flex-wrap: wrap; gap: .4rem; }
-.hw .pd b { color: var(--warn); }
+.hw .pd b { color: var(--warn); } .hw .pd b.c-bad { color: var(--bad); }
 .nasrow { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(auto-fit, minmax(20rem, 1fr)); gap: .9rem; }
 .nas { background: var(--panel); border-radius: 1rem; padding: .85rem 1.1rem; display: grid; grid-template-columns: auto 1fr auto; gap: .35rem 1rem; align-items: center; border-left: .3rem solid var(--nas); }
 .nas.bad { border-left-color: var(--bad); }
@@ -146,6 +146,11 @@ header { display: flex; align-items: center; gap: 1.4rem; }
 .legend { display: flex; gap: 1.1rem; font-size: .82rem; color: var(--muted); }
 .legend span { display: flex; align-items: center; gap: .35rem; }
 
+/* many tiles: denser first, then only what is not fine */
+.dense .tiles.g1 { grid-template-columns: repeat(2, 1fr); } .dense .tiles.g3 { grid-template-columns: repeat(5, 1fr); } .dense .tiles { gap: .35rem; } .dense .tile { padding: .3rem .55rem; } .dense .tile .sub { display: none; } .dense .tile .n { font-size: .88rem; }
+.fit { flex: 1; min-height: 0; overflow: hidden; } .fit .gone { display: none; } .morefit { color: var(--muted); padding-top: .5rem; font-size: .95rem; }
+@media (prefers-reduced-motion: reduce) { *, .overall .dot { animation: none !important; transition: none !important; } }
+
 /* ---------- footer */
 footer { display: flex; align-items: center; gap: 1.4rem; font-size: .9rem; color: var(--muted); white-space: nowrap; }
 footer .upd { margin-left: auto; display: flex; align-items: center; gap: .5rem; }
@@ -162,6 +167,7 @@ footer .upd { margin-left: auto; display: flex; align-items: center; gap: .5rem;
   </header>
   <div id="pages">
     <section class="page" id="p-res">
+      <div class="panel" id="first" style="display:none;grid-column:1/-1"></div>
       <div class="panel node" id="node-a"></div>
       <div class="panel node" id="node-b"></div>
       <div class="nasrow" id="nas"></div>
@@ -175,8 +181,8 @@ footer .upd { margin-left: auto; display: flex; align-items: center; gap: .5rem;
       </div>
     </section>
     <section class="page" id="p-run">
-      <div class="panel"><h3>Proxmox · VMs &amp; LXC <span id="g-sum"></span></h3><div id="guests"></div></div>
-      <div class="panel"><h3>Docker · Container <span class="legend"><span><i class="dot ok"></i>läuft</span><span><i class="dot bad"></i>aus / Fehler</span><span><i class="dot warn"></i>startet</span><span><i class="dot off"></i>keine Verbindung</span></span></h3><div id="ctrs"></div></div>
+      <div class="panel"><h3>Proxmox · VMs &amp; LXC <span id="g-sum"></span></h3><div class="fit" id="guests"></div></div>
+      <div class="panel"><h3>Docker · Container <span class="legend"><span><i class="dot ok"></i>läuft</span><span><i class="dot bad"></i>aus / Fehler</span><span><i class="dot warn"></i>startet</span><span><i class="dot off"></i>keine Verbindung</span></span></h3><div class="fit" id="ctrs"></div></div>
     </section>
   </div>
   <footer id="foot"></footer>
@@ -190,17 +196,21 @@ const PAGES = [{ id: 'p-res', name: 'Ressourcen' }, { id: 'p-up', name: 'Uptime 
 const qs = new URLSearchParams(location.search);
 const INTERVAL = Math.max(5, +qs.get('interval') || 20) * 1000;
 const PINNED = qs.has('page') ? Math.min(PAGES.length, Math.max(1, +qs.get('page'))) - 1 : null;
+let nodeAt = -1, nodePages = 1, last = null;   // more than two nodes: two at a time, the next two on every visit of page 1
+function nextNodes() { nodeAt = (nodeAt + 1) % nodePages; if (last) renderRes(last); }
 let cur = PINNED ?? 0, timer = null, paused = PINNED !== null;
 document.documentElement.style.setProperty('--dur', INTERVAL / 1000 + 's');
 $('tabs').innerHTML = PAGES.map((p, i) => `<div class="tab" data-i="${i}">${p.name}<i class="prog"></i></div>`).join('');
 function show(i) {
   cur = (i + PAGES.length) % PAGES.length;
+  if (cur === 0) nextNodes();
   PAGES.forEach((p, k) => $(p.id).classList.toggle('on', k === cur));
   [...$('tabs').children].forEach((t, k) => { t.classList.toggle('on', k === cur); const pr = t.querySelector('.prog'); pr.style.animation = 'none'; void pr.offsetWidth; pr.style.animation = ''; });
   clearTimeout(timer);
   if (!paused) timer = setTimeout(() => show(cur + 1), INTERVAL);
 }
 document.body.classList.toggle('paused', paused);
+if (PINNED === 0) setInterval(nextNodes, INTERVAL);
 document.addEventListener('keydown', e => {
   if (e.key === 'ArrowRight') show(cur + 1); else if (e.key === 'ArrowLeft') show(cur - 1);
   else if (e.key === ' ') { paused = !paused; document.body.classList.toggle('paused', paused); show(cur); }
@@ -218,7 +228,7 @@ function clock() {
 clock(); setInterval(clock, 1000);
 
 // ---------- helpers
-const agoDe = ts => { const s = Math.max(0, (Date.now() - ts) / 1000); return s < 60 ? `vor ${Math.round(s)} s` : s < 3600 ? `vor ${Math.round(s / 60)} min` : s < 86400 ? `vor ${Math.round(s / 3600)} h` : `vor ${Math.round(s / 86400)} T`; };
+const agoDe = ts => { const s = Math.max(0, (srvNow() - ts) / 1000); return s < 60 ? `vor ${Math.round(s)} s` : s < 3600 ? `vor ${Math.round(s / 60)} min` : s < 86400 ? `vor ${Math.round(s / 3600)} h` : `vor ${Math.round(s / 86400)} T`; };
 const durDe = s => { s = Math.floor(s); const d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60); return d ? `${d} T ${h} h` : h ? `${h} h ${m} min` : `${m} min`; };
 const bar = (p, c) => `<div class="bar"><i style="width:${Math.min(100, Math.max(0, p))}%;background:${hot(p) || c}"></i></div>`;
 const STYPE = { dir: 'Lokal', lvmthin: 'LVM-Thin', lvm: 'LVM', zfspool: 'ZFS', nfs: 'NFS', cifs: 'SMB', pbs: 'Backup', btrfs: 'Btrfs', cephfs: 'Ceph', rbd: 'Ceph' };
@@ -231,25 +241,39 @@ function nicName(k, v) {
 }
 
 // ---------- page 1: resources
+// management controller of a node (iLO, iRMC, iDRAC ...)
+const bmcOf = (s, node) => { const b = (s.servers || []).find(x => x.node === node && x.driver); return b ? { ...b, name: b.bmcName || b.driverName } : null; };
+// watts, power supplies, inlet temperature, then the hottest sensors and the fans – whatever this controller reports
+function hwRow(b) {
+  const num = x => `${+x.value.toFixed(1)} ${esc(x.unit || '')}`, have = k => (b.sensors || []).filter(x => x.kind === k && x.value != null);
+  const cls = x => x.status === 'crit' ? 'c-bad' : x.status === 'warn' ? 'c-warn' : '';
+  const temps = have('temp'), inlet = temps.find(x => /ambient|inlet|einlass/i.test(x.name));
+  const psus = (b.sensors || []).filter(x => (x.kind === 'psu' || /^PSU\d/i.test(x.name)) && x.status !== 'absent');
+  const near = x => x.critical || x.caution ? x.value / (x.critical || x.caution) : x.value / 100;
+  const rest = [...temps.filter(x => x !== inlet).sort((a, c) => near(c) - near(a)).slice(0, 4), ...have('fan').slice(0, 4)];
+  const cell = (n, v, c = '') => `<span class="pd">${esc(n)} <b class="${c}">${v}</b></span>`;
+  return `<div class="sect">Hardware · ${esc(b.name)}</div><div class="hw">${cell('⚡ Gesamt', b.watts != null ? Math.round(b.watts) + ' W' : '–')}`
+    + psus.slice(0, 2).map(x => cell(x.name.replace(/ Power$/, ''), x.value != null ? num(x) : x.status === 'ok' ? 'OK' : esc(x.status), cls(x))).join('')
+    + (inlet ? cell('Raum', num(inlet), cls(inlet)) : '') + rest.map(x => cell(x.name, num(x), cls(x))).join('') + '</div>';
+}
 function nodeCard(n, s) {
   const p = primary(s), pn = p?.slow?.nodes?.find(x => x.node === n.name);
   const online = n.online && n.live;
   const l = n.live, sl = n.slow, h = n.history || [];
   if (!l && !sl) {
-    const bb = s.bmc && s.bmc.node === n.name && s.bmc.online ? s.bmc : null;
+    const b0 = bmcOf(s, n.name), bb = b0?.online ? b0 : null;
     const off = bb?.power === 'off';
     let h0 = `<div class="node-head"><span class="dot bad"></span><span class="nm">${esc(n.name)}</span><span class="ip">${nodeIp(n)}</span><div class="meta"><span class="badge bad">${off ? 'AUS' : 'OFFLINE'}</span></div></div>
       <div class="offbar"><div class="big">${off ? 'AUSGESCHALTET' : bb?.power === 'on' ? 'STARTET' : 'OFFLINE'}</div><div class="s">${off ? `laut ${esc(bb.name)} · Werte erscheinen, sobald der Server läuft` : 'Noch keine Daten – Node nicht erreichbar'}</div></div>`;
-    if (bb) { const S = nm => bb.sensors.find(x => x.name === nm), v = x => x && x.value != null ? `${x.value} ${x.unit}` : '–';
-      h0 += `<div class="sect">Hardware · ${esc(bb.name)}</div><div class="hw"><span class="pd">⚡ Gesamt <b>${v(S('Total Power'))}</b></span><span class="pd">PSU 1 <b>${v(S('PSU1 Power'))}</b></span><span class="pd">PSU 2 <b>${v(S('PSU2 Power'))}</b></span><span class="pd">Raum <b>${v(S('Ambient'))}</b></span><span class="pd">Board <b>${v(S('Systemboard'))}</b></span></div>`; }
+    if (bb) h0 += hwRow(bb);
     return h0;
   }
   const ver = sl?.version?.version ? `PVE ${sl.version.version}` : '';
   let head = `<div class="node-head"><span class="dot ${online ? 'ok' : 'bad'}"></span><span class="nm">${esc(n.name)}</span><span class="ip">${nodeIp(n)}</span>`;
-  head += online ? `<div class="meta"><span>Up <b>${durDe(l.uptime)}</b></span><span>Load <b>${l.load.map(x => x.toFixed(2)).join(' ')}</b></span>${ver ? `<span>${esc(ver)}</span>` : ''}</div></div>`
-    : `<div class="meta"><span class="badge bad">${s.bmc?.node === n.name && s.bmc.online && s.bmc.power === 'off' ? 'AUS' : 'OFFLINE'}</span></div></div>`;
+  head += online ? `<div class="meta"><span>Up <b>${durDe(l.uptime)}</b></span><span>Load <b>${(l.load || []).map(x => x.toFixed(2)).join(' ')}</b></span>${ver ? `<span>${esc(ver)}</span>` : ''}</div></div>`
+    : `<div class="meta"><span class="badge bad">${bmcOf(s, n.name)?.online && bmcOf(s, n.name).power === 'off' ? 'AUS' : 'OFFLINE'}</span></div></div>`;
   let html = head;
-  const b = s.bmc && s.bmc.node === n.name ? s.bmc : null;
+  const b = bmcOf(s, n.name);
   const powerOff = b?.online && b.power === 'off';
   if (!online && powerOff) html += `<div class="offbar"><div class="big">AUSGESCHALTET</div><div class="s">laut ${esc(b.name)} · zuletzt online ${n.lastSeen ? agoDe(n.lastSeen) : 'unbekannt'} · unten letzter bekannter Stand</div></div>`;
   else if (!online) html += `<div class="offbar"><div class="big">${pn?.status === 'online' ? 'KEIN AGENT' : b?.online && b.power === 'on' ? 'STARTET' : 'OFFLINE'}</div><div class="s">${pn?.status === 'online' ? 'Proxmox läuft, Stats-Agent wird automatisch installiert' : `Nicht erreichbar · zuletzt gesehen ${n.lastSeen ? agoDe(n.lastSeen) : 'unbekannt'}`} · unten letzter bekannter Stand</div></div>`;
@@ -271,9 +295,7 @@ function nodeCard(n, s) {
   }
   // server hardware from the management controller (iRMC/IPMI)
   if (b?.online) {
-    const S = nm => b.sensors.find(x => x.name === nm), v = x => x && x.value != null ? `${x.value} ${x.unit}` : '–';
-    const extra = b.sensors.filter(x => (x.unit === '°C' || x.unit === 'RPM') && x.value != null && !['Ambient', 'Systemboard'].includes(x.name));
-    html += `<div class="sect">Hardware · ${esc(b.name)}</div><div class="hw"><span class="pd">⚡ Gesamt <b>${v(S('Total Power'))}</b></span><span class="pd">PSU 1 <b>${v(S('PSU1 Power'))}</b></span><span class="pd">PSU 2 <b>${v(S('PSU2 Power'))}</b></span><span class="pd">Raum <b>${v(S('Ambient'))}</b></span><span class="pd">Board <b>${v(S('Systemboard'))}</b></span>${extra.slice(0, 6).map(x => `<span class="pd">${esc(x.name)} <b>${x.value}${x.unit === '°C' ? '°C' : ' rpm'}</b></span>`).join('')}</div>`;
+    html += hwRow(b);
   }
   // node-local storage (shared NAS volumes are shown once below)
   const stor = (sl?.storage || []).filter(x => !x.shared && x.enabled !== 0 && x.active).sort((a, b) => (a.type === 'dir' ? -1 : 0) - (b.type === 'dir' ? -1 : 0) || b.total - a.total);
@@ -291,18 +313,22 @@ function nodeCard(n, s) {
 function renderRes(s) {
   const nodes = Object.values(s.nodes).sort((a, b) => a.name.localeCompare(b.name, 'de', { numeric: true }));
   const ids = ['node-a', 'node-b'];
-  ids.forEach((id, i) => { const n = nodes[i]; const el = $(id); el.style.display = n ? '' : 'none'; if (n) { el.classList.toggle('off', !n.online); patch(el, nodeCard(n, s)); } });
+  nodePages = Math.max(1, Math.ceil(nodes.length / 2)); if (nodeAt >= nodePages || nodeAt < 0) nodeAt = 0;
+  $('tabs').firstChild.firstChild.nodeValue = PAGES[0].name + (nodePages > 1 ? ` ${nodeAt + 1}/${nodePages}` : '');
+  const none = !nodes.length && !(s.storages || []).length && !s.nas; $('first').style.display = none ? '' : 'none';
+  if (none) patch($('first'), `<div class="empty" style="font-size:1.3rem"><div>Noch keine Proxmox-Knoten und kein NAS eingerichtet.<br><span class="muted">Zum Einrichten <b>${esc(location.host)}</b> an einem Computer oder Handy öffnen.</span></div></div>`);
+  $('node-a').style.gridColumn = nodes[nodeAt * 2 + 1] ? '' : '1 / -1';
+  ids.forEach((id, i) => { const n = nodes[nodeAt * 2 + i]; const el = $(id); el.style.display = n ? '' : 'none'; if (n) { el.classList.toggle('off', !n.online); patch(el, nodeCard(n, s)); } });
   // shared storage (NAS volumes) once, from whichever node has the freshest view
   const seen = {};
   for (const n of nodes.filter(n => n.slow).sort((a, b) => (b.online - a.online))) for (const x of n.slow.storage || []) if (x.shared && x.enabled !== 0 && !seen[x.storage]) seen[x.storage] = x;
   const nas = Object.values(seen).sort((a, b) => a.storage.localeCompare(b.storage));
-  const N = s.nas;
-  const nasCard = N ? (() => {
+  const nasCard = (s.storages || (s.nas ? [s.nas] : [])).slice(0, 4).map(N => {
     if (!N.online && !N.model) return `<div class="nas bad"><div class="ic">🗄</div><div class="n">${esc(N.name || 'NAS')}<span>keine Verbindung</span></div><div class="p c-bad">offline</div><div class="u">${esc(N.error || '')}</div></div>`;
-    const memPct = N.mem?.total ? 100 - (N.mem.avail + N.mem.cached) / N.mem.total * 100 : 0;
-    const dk = (N.disks || []).map(d => `<span class="${d.status === 'normal' && d.smart === 'normal' ? '' : d.status === 'not_use' ? 'c-off' : 'c-bad'}">${esc(d.id)} ${d.temp != null ? d.temp + '°' : '–'}</span>`).join(' · ');
-    return `<div class="nas ${N.online ? '' : 'bad'}"><div class="ic">💾</div><div class="n">${esc(N.model || N.name)}<span>${esc(N.dsm || '')}${N.update ? ' · <b class="c-warn">Update</b>' : ''}</span></div><div class="p">${N.online ? Math.round(N.cpuPct || 0) + '%' : '<span class="c-bad">offline</span>'}</div>${bar(N.cpuPct || 0, cssVar('--nas'))}<div class="u">CPU · RAM ${Math.round(memPct)}% von ${bytes(N.mem?.total)} · ${N.temp ? N.temp + ' °C' : ''} · Platten: ${dk}</div></div>`;
-  })() : '';
+    const memPct = N.mem?.total ? N.mem.used / N.mem.total * 100 : 0;
+    const dk = (N.disks || []).map(d => `<span class="${d.status === 'off' ? 'c-off' : d.status === 'crit' || d.smart === 'crit' ? 'c-bad' : d.status === 'warn' || d.smart === 'warn' ? 'c-warn' : ''}">${esc(d.id)} ${d.temp != null ? d.temp + '°' : '–'}</span>`).join(' · ');
+    return `<div class="nas ${N.online ? '' : 'bad'}"><div class="ic">💾</div><div class="n">${esc(N.model || N.name)}<span>${esc(N.os || '')}${N.update ? ' · <b class="c-warn">Update</b>' : ''}</span></div><div class="p">${N.online ? Math.round(N.cpuPct || 0) + '%' : '<span class="c-bad">offline</span>'}</div>${bar(N.cpuPct || 0, cssVar('--nas'))}<div class="u">CPU · RAM ${Math.round(memPct)}% von ${bytes(N.mem?.total)} · ${N.temp ? N.temp + ' °C' : ''} · Platten: ${dk}</div></div>`;
+  }).join('');
   patch($('nas'), nasCard + nas.map(x => { const pp = pct(x.used, x.total); return `<div class="nas ${x.active ? '' : 'bad'}"><div class="ic">🗄</div><div class="n">${esc(x.storage)}<span>${STYPE[x.type] || esc(x.type)} · NAS</span></div><div class="p">${x.active ? pp.toFixed(1) + '%' : '<span class="c-bad">offline</span>'}</div>${bar(pp, cssVar('--nas'))}<div class="u">${bytes(x.used)} belegt · <b>${bytes(x.avail)}</b> frei · ${bytes(x.total)} gesamt</div></div>`; }).join(''));
 }
 
@@ -319,7 +345,7 @@ function renderUp(s, svcStatus) {
   const nodeKpi = n => n.online && n.live ? kpi(`Uptime ${esc(n.name)}`, durDe(n.live.uptime), `online · ${nodeIp(n)}`, '') : kpi(`Uptime ${esc(n.name)}`, 'offline', n.lastSeen ? `zuletzt ${agoDe(n.lastSeen)}` : 'nicht erreichbar', 'c-bad');
   const hosts = Object.entries(s.hosts || {});
   patch($('kpis'),
-    kpi('Dienste', `${mons.length - down}/${mons.length}`, down ? `${down} down` : 'alle erreichbar', down ? 'c-bad' : 'c-ok') +
+    kpi('Dienste', mons.length ? `${mons.length - down}/${mons.length}` : '–', !mons.length ? 'keine Monitore' : down ? `${down} down` : 'alle erreichbar', !mons.length ? '' : down ? 'c-bad' : 'c-ok') +
     kpi('Ø Uptime 24 h', avg == null ? '–' : avg.toFixed(2) + '%', 'über alle Dienste', avg == null ? '' : avg >= 99.5 ? 'c-ok' : avg >= 95 ? 'c-warn' : 'c-bad') +
     kpi('Fehler · 1 h', errs, `${warns} Warnungen`, errs ? 'c-bad' : 'c-ok') +
     nodes.sort((a, b) => a.name.localeCompare(b.name, 'de', { numeric: true })).map(nodeKpi).join('') +
@@ -346,6 +372,16 @@ function renderUp(s, svcStatus) {
 const title = s => s.replace(/[-_]+/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
 
 // ---------- page 3: guests & containers
+// Everything must fit on one screen without scrolling. Too much: smaller tiles, then healthy ones are only counted.
+function fit(el, html) {
+  const size = el.clientWidth + 'x' + el.clientHeight; if (el._h === html && el._size === size) return; el._h = null; patch(el, html); el._size = size;
+  const over = () => el.scrollHeight > el.clientHeight + 1; el.classList.remove('dense'); if (!over()) return;
+  el.classList.add('dense'); if (!over()) return;
+  const more = document.createElement('div'); more.className = 'morefit'; el.append(more);
+  const rank = t => t.matches('.ok') ? 0 : t.matches('.stopped') ? 1 : t.matches('.off') ? 2 : 3, all = [...el.querySelectorAll('.tile')].map((t, i) => ({ t, r: rank(t), i })).sort((a, b) => a.r - b.r || b.i - a.i).map(x => x.t);
+  const hide = n => { all.forEach((t, i) => t.classList.toggle('gone', i < n)); more.textContent = `${n} weitere, ${all.slice(0, n).every(t => rank(t) === 0) ? 'alle laufen' : 'aus Platzgründen nicht gezeigt'}`; };
+  let lo = 1, hi = all.length; while (lo < hi) { const m = (lo + hi) >> 1; hide(m); over() ? lo = m + 1 : hi = m; } hide(lo);
+}
 const guestNames = {};
 function renderRun(s) {
   // guest list from the primary node; names/maxmem may only be known from a node's older snapshot
@@ -363,23 +399,23 @@ function renderRun(s) {
     const tiles = gs.map(g => {
       const nm = g.name || guestNames[g.id]?.name || `${g.type === 'qemu' ? 'VM' : 'CT'} ${g.vmid}`;
       let cls, st, sub;
-      const srvOff = s.bmc?.online && s.bmc.node === node && s.bmc.power === 'off';
-      if ((!on || g.status === 'unknown') && srvOff) { cls = 'stopped'; st = 'Server aus'; sub = `${node} ist ausgeschaltet (${esc(s.bmc.name)})`; }
+      const bn = bmcOf(s, node), srvOff = bn?.online && bn.power === 'off';
+      if ((!on || g.status === 'unknown') && srvOff) { cls = 'stopped'; st = 'Server aus'; sub = `${node} ist ausgeschaltet (${esc(bn.name)})`; }
       else if (!on || g.status === 'unknown') { cls = 'off'; st = 'Keine Verbindung'; sub = `Node ${node} nicht erreichbar`; }
       else if (g.status === 'running') { running++; cls = 'ok'; st = 'Läuft'; sub = `Up ${durDe(g.uptime || 0)} · CPU ${((g.cpu || 0) * 100).toFixed(0)}% · RAM ${bytes(g.mem)} / ${bytes(g.maxmem)}`; }
       else if (g.status === 'paused' || g.status === 'suspended') { cls = 'warn'; st = 'Pausiert'; sub = 'angehalten'; }
       else { cls = 'stopped'; st = 'Aus'; sub = `abgeschaltet · ${bytes(g.maxmem || guestNames[g.id]?.maxmem)} RAM zugewiesen`; }
       return `<div class="tile ${cls}"><span class="n"><span class="kind">${g.type === 'qemu' ? 'VM' : 'LXC'}</span><span class="id">${g.vmid}</span>${esc(nm)}</span><span class="st">${st}</span><span class="sub">${sub}</span></div>`;
     }).join('');
-    const nodeOff = !on && s.bmc?.online && s.bmc.node === node && s.bmc.power === 'off';
+    const nodeOff = !on && bmcOf(s, node)?.online && bmcOf(s, node).power === 'off';
     return `<div class="grp"><span class="dot ${on ? 'ok' : 'bad'}"></span>${esc(node)}${on ? '' : nodeOff ? ' · <span class="c-off">ausgeschaltet</span>' : ' · <span class="c-bad">offline</span>'}<span class="cnt">${gs.filter(g => on && g.status === 'running').length}/${gs.length} laufen</span></div><div class="tiles g1">${tiles}</div>`;
   }).join('');
-  patch($('guests'), html || '<div class="empty">Keine Proxmox-Daten</div>');
+  fit($('guests'), html || '<div class="empty">Keine Proxmox-Daten</div>');
   patch($('g-sum'), `${running}/${list.length} laufen`);
 
   // containers grouped by docker host; unreachable hosts show their last known containers
   const hosts = Object.entries(s.hosts || {}).sort(([a], [b]) => a.localeCompare(b));
-  patch($('ctrs'), hosts.map(([hn, h]) => {
+  fit($('ctrs'), hosts.map(([hn, h]) => {
     let items;
     if (h.online) {
       items = s.containers.filter(c => c.host === hn).map(c => {
@@ -417,10 +453,11 @@ function renderCommon(s) {
   if (nodesDown.length) msgs.push(`${nodesDown.map(n => n.name).join(', ')} offline`);
   if (hostsDown.length) msgs.push(`${hostsDown.map(([k]) => k).join(', ')} nicht erreichbar`);
   if (ctrBad) msgs.push(`${ctrBad} Container gestört`);
+  if (Object.entries(s.errors || {}).some(([k, v]) => v && /^[A-Z]/.test(k))) msgs.push('Daten werden nicht gespeichert');
   const ov = $('overall');
   ov.className = 'overall ' + (down || hostsDown.length || ctrBad ? 'bad' : msgs.length || (cluster && !cluster.quorate) ? 'warn' : 'ok');
   ov.lastElementChild.textContent = msgs.length ? msgs.join(' · ') : 'Alles in Ordnung';
-  const fresh = p && Date.now() - p.lastSeen < 8000;
+  const fresh = !Object.keys(s.nodes).length || p && srvNow() - p.lastSeen < 8000;   // without Proxmox the answer itself is the sign of life
   patch($('foot'), (cluster && !cluster.quorate ? `<span class="c-warn">⚠ Cluster ohne Quorum</span>` : cluster ? `<span>Cluster <b style="color:var(--text)">${esc(cluster.name)}</b> · Quorum ok</span>` : '') +
     `<span>Container <b style="color:var(--text)">${s.containers.filter(c => c.state === 'running').length}/${s.containers.length}</b> laufen</span>` +
     `<span class="faint">${paused ? 'Playlist pausiert (Leertaste)' : `Wechsel alle ${INTERVAL / 1000} s · ← → zum Blättern`}</span>` +
@@ -429,11 +466,10 @@ function renderCommon(s) {
 
 function render(s, err) {
   $('conn').style.display = err ? 'grid' : 'none';
+  if (err) $('conn').textContent = err === 'login' ? 'Nur nach Anmeldung sichtbar. Bitte einmal die Startseite öffnen und anmelden.' : 'Verbindung zum Dashboard wird wiederhergestellt…';
   if (!s) return;
-  renderCommon(s);
-  renderRes(s);
-  renderUp(s);
-  renderRun(s);
+  last = s;
+  for (const f of [renderCommon, renderRes, renderUp, renderRun]) try { f(s); } catch (e) { console.error(e); }   // one odd value must not blank the other pages
 }
 poll(render, 2000);
 
@@ -443,7 +479,8 @@ async function wake() { try { await navigator.wakeLock?.request('screen'); } cat
 wake(); document.addEventListener('visibilitychange', () => document.visibilityState === 'visible' && wake());
 let ct; document.addEventListener('mousemove', () => { document.body.classList.add('cursor'); clearTimeout(ct); ct = setTimeout(() => document.body.classList.remove('cursor'), 2500); });
 document.addEventListener('click', () => { try { document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen(); } catch {} });
-setTimeout(() => location.reload(), 6 * 3600 * 1000);
+// fresh code every 6 h, but only while the server answers: nobody clicks away a browser error page on a TV
+setInterval(async () => { try { if ((await fetch('/tv', { cache: 'no-store' })).ok) location.reload(); } catch {} }, 6 * 3600 * 1000);
 </script>
 </body>
 </html>

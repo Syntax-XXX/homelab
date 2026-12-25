@@ -6,8 +6,8 @@ services:
     restart: unless-stopped
     mem_limit: 512m
     environment:
-      USER_UID: "1000"
-      USER_GID: "1000"
+      USER_UID: ${PUID:-1000}
+      USER_GID: ${PGID:-1000}
       TZ: ${TZ:-Europe/Berlin}
       FORGEJO__database__DB_TYPE: sqlite3
       FORGEJO__server__DOMAIN: ${FORGEJO_DOMAIN:-git.local}
@@ -46,13 +46,13 @@ services:
       PUID: ${PUID:-1000}
       PGID: ${PGID:-1000}
       TZ: ${TZ:-Europe/Berlin}
-      PASSWORD: ${CODE_PASSWORD}
+      PASSWORD: ${CODE_PASSWORD:?fehlt in .env – ohne Passwort wäre code-server offen}
       DEFAULT_WORKSPACE: /workspace
     volumes:
       - ${APPDATA:-/opt/appdata}/code-server:/config
       - ${GIT_STORAGE:-/srv/git}/workspace:/workspace
     extra_hosts:
-      - "git.local:${HOST_IP}"
+      - "git.local:${HOST_IP:?fehlt in .env}"
     ports:
       - "8443:8443"
     labels:

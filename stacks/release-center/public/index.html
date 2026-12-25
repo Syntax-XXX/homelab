@@ -75,12 +75,13 @@ const when = t => t ? new Date(t).toLocaleString('de-DE', { dateStyle:'short', t
 const VERD = { ok:'✅ Sieht gut aus', warn:'⚠️ Bitte prüfen', block:'⛔ Nicht pushen' };
 const group = it => ({ queued:'reviewing', reviewing:'reviewing', error:'pending', superseded:'rejected' }[it.status] || it.status);
 
-async function load() { try { S = await (await fetch('/api/state', { cache:'no-store' })).json(); render(); } catch {} }
+async function load() { try { const r = await fetch('/api/state', { cache:'no-store' }); if (!r.ok) return; S = await r.json(); render(); } catch {} }
 function render() {
   $('gh').textContent = S.github.connected ? 'GitHub: ' + S.github.user : 'GitHub nicht verbunden'; $('gh').className = 'pill ' + (S.github.connected ? 'ok' : 'bad');
   $('ai').textContent = S.ai.model ? 'KI: ' + S.ai.model.split('/').pop() + ' (Groq)' : 'KI aus'; $('ai').className = 'pill ' + (S.ai.model ? 'ok' : 'bad');
   $('fj').href = S.forgejo || '#'; $('code').href = S.links?.code || '#'; $('dash').href = S.links?.dashboard || '#';
   $('banner').innerHTML = S.github.connected ? '' : '<div class="banner">GitHub ist noch nicht verbunden – Builds werden geprüft, aber Pushen geht erst, wenn GITHUB_USER und GITHUB_TOKEN gesetzt sind.</div>';
+  if (S.readOnly) $('banner').innerHTML += '<div class="banner">Nur lesbar: Zum Freigeben UI_USER und UI_PASSWORD in release-center.env setzen.</div>';
   const cnt = k => S.items.filter(i => k === 'all' || group(i) === k).length;
   $('tabs').innerHTML = TABS.map(([k,l]) => `<button data-t="${k}" class="${k===tab?'act':''}">${l}<b>${cnt(k)||''}</b></button>`).join('');
   const items = S.items.filter(i => tab === 'all' || group(i) === tab);
@@ -93,12 +94,13 @@ function card(it) {
   if (it.status === 'queued' || it.status === 'reviewing') body = `<div class="sub"><span class="spin"></span> ${esc(it.progress || 'KI und Secret-Scan laufen …')}</div>`;
   else if (it.status === 'failed') body = `<div class="err">Der Build ist fehlgeschlagen – siehe <a href="${esc(it.runUrl)}" target="_blank">Log</a>.</div>`;
   else if (it.ai) body = `<div class="verdict ${v}">${VERD[v]}</div><div class="summary">${esc(it.ai.summary)}</div>` +
-      (it.secrets?.length ? `<div class="secrets">🔑 Gitleaks: ${it.secrets.length} mögliche Secrets – ${it.secrets.slice(0,5).map(s => `<span class="mono">${esc(s.file)}:${s.line}</span> (${esc(s.rule)})`).join(', ')}</div>` : '') +
-      (it.ai.findings?.length ? `<ul class="f">${it.ai.findings.map(f => `<li><span class="sev ${esc(f.severity)}">${esc(f.severity)}</span><span>${f.file ? `<span class="mono">${esc(f.file)}${f.line ? ':'+f.line : ''}</span> – ` : ''}${esc(f.text)}</span></li>`).join('')}</ul>` : '');
+      (it.secrets?.length ? `<div class="secrets">🔑 Gitleaks: ${it.secrets.length} mögliche Secrets – ${it.secrets.slice(0,5).map(s => `<span class="mono">${esc(s.file)}:${esc(s.line)}</span> (${esc(s.rule)})`).join(', ')}</div>` : '') +
+      (it.ai.findings?.length ? `<ul class="f">${it.ai.findings.map(f => `<li><span class="sev ${esc(f.severity)}">${esc(f.severity)}</span><span>${f.file ? `<span class="mono">${esc(f.file)}${f.line ? ':'+esc(f.line) : ''}</span> – ` : ''}${esc(f.text)}</span></li>`).join('')}</ul>` : '');
+  if (['pending','error'].includes(it.status) && !it.scanned) body += `<div class="secrets">⚠️ Secret-Scan nicht gelaufen</div>`;
   if (it.error) body += `<div class="err">Fehler: ${esc(it.error)}</div>`;
   if (errs[it.id]) body += `<div class="err">${esc(errs[it.id])}</div>`;
   let act = '';
-  if (['pending','error'].includes(it.status)) act = `<div class="actions">
+  if (!S.readOnly && ['pending','error'].includes(it.status)) act = `<div class="actions">
       ${first ? `<select data-vis="${esc(it.id)}"><option value="private">Neues GitHub-Repo: privat</option><option value="public" ${it.repo.endsWith('/homelab')?'selected':''}>Neues GitHub-Repo: öffentlich</option></select>` : `<span class="sub">→ github.com/${esc(S.github.user)}/${esc(known.ghName)}</span>`}
       <button class="b go" data-a="push" data-id="${esc(it.id)}" ${busy[it.id]?'disabled':''}>${busy[it.id]==='push'?'Pushe …':'Auf GitHub pushen'}</button>
       <button class="b no" data-a="reject" data-id="${esc(it.id)}">Ablehnen</button>
@@ -115,7 +117,8 @@ document.addEventListener('click', async e => {
   const opts = {};
   if (a === 'push') {
     const vis = document.querySelector(`select[data-vis="${CSS.escape(id)}"]`); if (vis) opts.visibility = vis.value;
-    if (it.ai?.verdict === 'block' && !confirm('Die KI rät vom Pushen ab. Trotzdem pushen?')) return;
+    if (it.ai?.verdict === 'block') { if (!confirm('Die KI rät vom Pushen ab. Trotzdem pushen?')) return; opts.force = true; }
+    if (!it.scanned) { if (!confirm('Der Secret-Scan ist für diesen Build nicht gelaufen. Wirklich ungeprüft pushen?')) return; opts.force = true; }
     if (it.secrets?.length) { if (!confirm(`Gitleaks hat ${it.secrets.length} mögliche Secrets gefunden. Wirklich trotzdem pushen?`)) return; opts.force = true; }
     if (!confirm(`${it.repo.split('/')[1]} (${it.sha.slice(0,7)}) jetzt auf GitHub pushen?`)) return;
   }

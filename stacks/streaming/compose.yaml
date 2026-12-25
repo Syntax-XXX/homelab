@@ -5,7 +5,14 @@ services:
     image: node:22-alpine
     container_name: streamfilter
     restart: unless-stopped
+    init: true
+    user: node
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
     command: ["node", "/app/server.js"]
+    environment:
+      KEEP: ${STREAMFILTER_KEEP:-⚡}   # Regex, was durchgelassen wird
     volumes:
       - ./streamfilter:/app:ro
     ports:
@@ -15,7 +22,7 @@ services:
     depends_on: [aiostreams]
     healthcheck: { test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/api/v1/status"], interval: 60s, timeout: 10s, retries: 3 }
   aiostreams:
-    image: ghcr.io/viren070/aiostreams:latest
+    image: ghcr.io/viren070/aiostreams:v2.39.2
     container_name: aiostreams
     env_file: aiostreams.env
     volumes: ["${APPDATA:-/opt/appdata}/aiostreams:/app/data"]
@@ -30,7 +37,7 @@ services:
       dashboard.description: Debrid-Quellen fuer Jellyfin
       dashboard.url: http://aiostreams.local/stremio/configure
   stremthru:
-    image: muniftanjim/stremthru:latest
+    image: muniftanjim/stremthru:0.106.0
     container_name: stremthru
     environment:
       STREMTHRU_LOG_LEVEL: info
@@ -45,7 +52,7 @@ services:
     labels:
       dashboard.hide: "true"
   comet:
-    image: g0ldyy/comet:latest
+    image: g0ldyy/comet:latest@sha256:3dcb2b1802bcc45ea9c1f1206088985baa88a8321ab3cb3408976356bfa8bbb3   # es gibt keine Versions-Tags
     container_name: comet
     init: true
     env_file: comet.env

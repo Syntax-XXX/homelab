@@ -12,6 +12,7 @@ Mein komplettes Homelab als Code: Medienserver mit Streaming, eigene Cloud, Moni
 | ⚡ **Streaming (Debrid)** | AIOStreams, Comet, StremThru, Streamfilter, Jellyfin-Plugin Gelato | [Streaming](docs/05-streaming-debrid.md) |
 | ☁️ **Cloud** | Nextcloud, Paperless-ngx, Obsidian LiveSync (CouchDB), Guacamole | [Cloud](docs/06-cloud.md) |
 | 📊 **Monitoring** | Eigenes Dashboard + TV-Modus, Uptime Kuma, Dozzle, Telegram-Bot, Stromzähler | [Monitoring](docs/08-monitoring-dashboard.md) |
+| 🖥️ **Hardware** | Server per iLO 3/4, IPMI, Redfish und Wake-on-LAN, dazu Steckdosen, Switches und NAS: schalten, Sensoren, Zeitpläne | [Server und Geräte](docs/11-management.md) |
 | 🛠️ **Development** | Forgejo (Git + Actions), Build-Runner, Code-Server, Release-Center (KI-Review → GitHub) | [Dev-Pipeline](docs/09-dev-pipeline.md) |
 | 🔐 **Zugriff** | Caddy (Reverse-Proxy), mDNS `*.local`, Tailscale (VPN, Subnet-Router, Exit-Node) | [Fernzugriff](docs/07-remote-vpn.md) |
 
@@ -123,7 +124,8 @@ Das Skript installiert bei Bedarf Docker, erzeugt alle `.env`-Dateien mit **zuf�
 
 ```
 .env.example          globale Einstellungen (IP, Pfade, Passwörter)
-setup.sh              interaktives Setup
+setup.sh              interaktives Setup (mehrfach ausführbar)
+tests/                Test für setup.sh; weitere Tests liegen neben dem Code
 stacks/<name>/        je ein Docker-Compose-Stack (+ *.env.example)
 host/agent/           Stats-/Docker-Agents fürs Dashboard (systemd)
 host/kiosk/           TV-Kiosk (X11 + Chromium) mit Zeitplan
@@ -144,7 +146,8 @@ docs/                 Anleitungen
 7. [Fernzugriff & VPN](docs/07-remote-vpn.md)
 8. [Monitoring, Dashboard & TV-Modus](docs/08-monitoring-dashboard.md)
 9. [Dev-Pipeline: Forgejo → Runner → KI-Review → GitHub](docs/09-dev-pipeline.md)
-10. [Hardware-Tipps (Fujitsu iRMC, Synology, Strom)](docs/10-hardware.md)
+10. [Hardware-Tipps (Fujitsu iRMC, HP iLO, Synology, Strom)](docs/10-hardware.md)
+11. [Server und Geräte verwalten (iLO, IPMI, Redfish, Steckdosen, Switches)](docs/11-management.md)
 
 ## Sicherheit
 
@@ -153,7 +156,10 @@ docs/                 Anleitungen
 - Alle Passwörter/Tokens stehen ausschließlich in `.env`-Dateien (in `.gitignore`), nie in Compose-Dateien.
 - Dienste sind nur im LAN bzw. über Tailscale erreichbar – **keine Portfreigaben im Router**.
 - Jeder Push durchläuft gitleaks + KI-Review, bevor er auf GitHub landet.
-- Agents (Port 9101/9102) sind Token-geschützt; binde sie an die LAN-IP und erlaube sie per Firewall nur dem Dashboard-Host.
+- Agents (Port 9101/9102) sind Token-geschützt, sprechen aber unverschlüsseltes HTTP; binde sie an die LAN-IP und erlaube sie per Firewall nur dem Dashboard-Host.
+- Dashboard, Uptime Kuma und Dozzle haben den Docker-Socket. Das entspricht root auf dem Host, auch mit `:ro`. Dozzle zeigt die Logs aller Container **ohne Anmeldung**.
+- Sonarr, Radarr, Prowlarr, Bazarr, MediathekArr, AIOStreams, Comet und der Streamfilter sind für jeden im LAN erreichbar; Anmeldung in der jeweiligen App einschalten, wo es sie gibt. Gäste gehören ins Gast-WLAN.
+- Docker umgeht `ufw`. Auf einem Server mit öffentlicher IP wären alle Ports offen.
 - Guacamole: SSH-Keys in Verbindungen sind für Guacamole-Admins sichtbar – Admin-Rechte nur für dich.
 
 ## Lizenz

@@ -30,12 +30,21 @@
 ### Strom
 Leerlauf ~160–230 W ≈ 5–6 ct/h. Der Stromzähler im Dashboard (`/strom`) zeigt Verlauf + Kosten.
 
+## HP ProLiant mit iLO 3 / iLO 4
+
+- Ins Dashboard einbinden: [Server und Geräte verwalten](11-management.md)
+- Die iLO-Weboberfläche von iLO 3 braucht TLS 1.0, das moderne Browser ablehnen. RIBCL per Skript geht:
+  ```bash
+  curl -k --tlsv1.0 --ciphers 'DEFAULT@SECLEVEL=0' --data-binary @befehl.xml https://<ilo-ip>/ribcl
+  ```
+- Ein Tastendruck (`PRESS_PWR_BTN`) auf einem ausgeschalteten Server schaltet ihn **ein**. In Skripten vorher immer `GET_HOST_POWER_STATUS` abfragen.
+
 ## Synology RS812 (NAS)
 
 - ARMv5, 1 Kern, 512 MB, DSM 6.2.4 (letzte Version) → **kein Docker, kein CasaOS**
 - NFS-Durchsatz ~30–35 MB/s (CPU-limitiert)
 - Optimieren: Universal Search (SynoFinder) und AFP abschalten
-- DSM-API fürs Dashboard (Login: `SYNO.API.Auth`, Werte: `SYNO.Core.System.Utilization`, `SYNO.Storage.CGI.Storage`)
+- Ins Dashboard einbinden: [Server und Geräte verwalten](11-management.md#synology)
 - Für mehr Tempo lohnt nur neue Hardware (x86 + TrueNAS/OMV)
 
 ## HP ProDesk 405 G4 (pve2)

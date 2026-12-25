@@ -6,5 +6,5 @@ WORKDIR /app
 COPY server.js ./
 COPY public ./public
 USER node
-ENV DATA_DIR=/data
+ENV NODE_ENV=production DATA_DIR=/data HOME=/tmp
 CMD ["node", "server.js"]
